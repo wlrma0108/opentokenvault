@@ -21,6 +21,7 @@ async fn echo(uri: Uri, headers: HeaderMap, body: Bytes) -> axum::Json<Value> {
     axum::Json(json!({
         "path": uri.to_string(),
         "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+        "x_customer": headers.get("x-customer").and_then(|v| v.to_str().ok()),
         "body": String::from_utf8_lossy(&body),
     }))
 }
@@ -31,12 +32,21 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+async fn redirector() -> axum::response::Redirect {
+    axum::response::Redirect::temporary("http://127.0.0.1:9/elsewhere")
+}
+
 async fn harness() -> Harness {
-    let upstream = spawn(Router::new().fallback(echo)).await;
+    let upstream = spawn(
+        Router::new()
+            .route("/redirect", axum::routing::post(redirector))
+            .fallback(echo),
+    )
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let state = AppState {
-        client: reqwest::Client::new(),
+        client: otv_proxy::upstream_client(std::time::Duration::from_secs(5)).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
@@ -146,4 +156,71 @@ async fn healthz_is_local() {
         .await
         .unwrap();
     assert_eq!(v["status"], "ok");
+}
+
+#[tokio::test]
+async fn url_path_query_and_headers_are_masked() {
+    let h = harness().await;
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "{}/v1/customers/900101-1234567/cards?pan=4111111111111111&mail=hong%40bank.co.kr&page=2",
+            h.proxy
+        ))
+        .header("authorization", "Bearer sk-4111111111111111")
+        .header("x-customer", "010-1234-5678")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "4");
+    let echoed: Value = resp.json().await.unwrap();
+    let path = echoed["path"].as_str().unwrap();
+    assert!(
+        path.starts_with("/v1/customers/%5BREDACTED%3ARRN%5D/cards?"),
+        "{path}"
+    );
+    assert!(path.contains("pan=%5BREDACTED%3ACARD%5D"), "{path}");
+    assert!(
+        path.contains("mail=%5BREDACTED%3AEMAIL%5D") && path.contains("page=2"),
+        "{path}"
+    );
+    assert_eq!(echoed["x_customer"], "[REDACTED:PHONE]");
+    assert_eq!(
+        echoed["auth"], "Bearer sk-4111111111111111",
+        "credentials are not touched"
+    );
+
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(
+        !log.contains("900101") && !log.contains("4111111111111111"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn untouched_urls_keep_their_encoding() {
+    let h = harness().await;
+    let resp = reqwest::get(format!("{}/a%2Fb/c?q=hello+world&x=%E2%9C%93", h.proxy))
+        .await
+        .unwrap();
+    let echoed: Value = resp.json().await.unwrap();
+    assert_eq!(echoed["path"], "/a%2Fb/c?q=hello+world&x=%E2%9C%93");
+}
+
+#[tokio::test]
+async fn upstream_redirects_are_not_followed() {
+    let h = harness().await;
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/redirect", h.proxy))
+        .body("hi")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        307,
+        "the 3xx is handed back, not followed by the proxy"
+    );
 }

@@ -20,7 +20,7 @@ pub mod detect;
 pub mod mask;
 pub mod vault;
 
-pub use audit::{AuditError, AuditLog, VerifyReport};
+pub use audit::{verify_with_anchor, AuditError, AuditLog, VerifyReport};
 pub use detect::{Detector, Finding, PiiKind};
 pub use mask::{MaskMode, MaskStats, Masker, Policy};
 pub use vault::{Vault, VaultError};

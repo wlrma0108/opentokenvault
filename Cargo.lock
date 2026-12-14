@@ -896,8 +896,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "form_urlencoded",
  "hex",
  "otv-core",
+ "percent-encoding",
  "rand 0.8.8",
  "reqwest",
  "serde_json",
