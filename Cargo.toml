@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/otv-core", "crates/otv-proxy"]
+members = ["crates/otv-core", "crates/otv-proxy", "crates/otv-bench"]
 
 [workspace.package]
 version = "0.1.0"
