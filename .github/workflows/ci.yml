@@ -25,6 +25,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo doc --workspace --no-deps
+      - name: Detection benchmark
+        run: cargo run --release -q -p otv-bench >> "$GITHUB_STEP_SUMMARY"
 
   audit:
     runs-on: ubuntu-latest

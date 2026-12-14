@@ -5,7 +5,7 @@
 //! | kind          | validation                                                         |
 //! |---------------|--------------------------------------------------------------------|
 //! | `Rrn`         | YYMMDD must be a real calendar date, 7th digit must be 1–8          |
-//! | `CardNumber`  | 13–19 digits, plausible IIN prefix, Luhn checksum                  |
+//! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
 //! | `Phone`       | Korean mobile prefix 010/011/016/017/018/019                       |
 //! | `Email`       | RFC-lite local@domain.tld                                          |
 //!
@@ -183,6 +183,7 @@ fn first_card_from(
         }
         let (start, end) = (groups[i].0, g.1);
         if ndigits >= 13
+            && card_layout_ok(&groups[i..=j])
             && card_ok(&text[start..end])
             && !accepted.iter().any(|f| f.start < end && start < f.end)
         {
@@ -276,11 +277,51 @@ pub fn luhn_ok(d: &[u8]) -> bool {
     sum % 10 == 0
 }
 
+/// Separated card numbers are printed in a small set of layouts
+/// (4-4-4-4, 4-4-4-4-3, Amex 4-6-5, Diners 4-6-4). Other groupings such as
+/// `YYMMDD-NNNNNNN` (RRN shape) or `NNN-NNN-NNNNNN` (bank account) are
+/// rejected even if the digits happen to pass Luhn.
+fn card_layout_ok(groups: &[(usize, usize)]) -> bool {
+    let sizes: Vec<usize> = groups.iter().map(|g| g.1 - g.0).collect();
+    matches!(
+        sizes.as_slice(),
+        [_] | [4, 4, 4, 4]
+            | [4, 4, 4, 4, 3]
+            | [4, 6, 5]
+            | [4, 6, 4]
+            | [4, 4, 4, 1]
+            | [4, 4, 4, 2]
+            | [4, 4, 4, 3]
+    )
+}
+
+/// Issuer-prefix (IIN) and length table, ISO/IEC 7812 as used by the major
+/// networks plus Korean domestic-only cards (prefix 9).
+fn iin_ok(d: &[u8]) -> bool {
+    let n = d.len();
+    let p = |k: usize| d.iter().take(k).fold(0u32, |a, &x| a * 10 + x as u32);
+    match d[0] {
+        4 => matches!(n, 13 | 16 | 19),                // Visa
+        5 => (51..=55).contains(&p(2)) && n == 16,     // Mastercard
+        2 => (2221..=2720).contains(&p(4)) && n == 16, // Mastercard 2-series
+        3 => match p(2) {
+            34 | 37 => n == 15,                                            // Amex
+            35 => (3528..=3589).contains(&p(4)) && (16..=19).contains(&n), // JCB
+            30 | 36 | 38 | 39 => (14..=19).contains(&n),                   // Diners
+            _ => false,
+        },
+        6 => {
+            (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3))) && (16..=19).contains(&n) // Discover
+                || p(2) == 62 && (16..=19).contains(&n) // UnionPay
+        }
+        9 => n == 16, // KR domestic
+        _ => false,
+    }
+}
+
 fn card_ok(s: &str) -> bool {
     let d = digits(s);
-    // Major-industry identifier 3 (Amex/JCB/Diners), 4 (Visa), 5 (MC),
-    // 6 (Discover/UnionPay), 9 (Korean domestic-only cards).
-    (13..=19).contains(&d.len()) && matches!(d[0], 3 | 4 | 5 | 6 | 9) && luhn_ok(&d)
+    (13..=19).contains(&d.len()) && iin_ok(&d) && luhn_ok(&d)
 }
 
 #[cfg(test)]
@@ -323,6 +364,20 @@ mod tests {
         // 20 digits: no 13-19 digit window may be reported.
         assert!(kinds("ref 41111111111111110000").is_empty());
         assert!(kinds("ref 90010112345670").is_empty());
+    }
+
+    #[test]
+    fn non_card_layouts_and_prefixes_are_rejected() {
+        // RRN-shaped and account-shaped groupings, even with a valid Luhn digit
+        assert!(kinds("500125-0935866")
+            .iter()
+            .all(|k| *k != PiiKind::CardNumber));
+        assert!(!kinds("계좌 4111-111-11111111").contains(&PiiKind::CardNumber));
+        // Luhn-valid but no such issuer (prefix 1)
+        assert!(kinds("1111111111111117").is_empty());
+        // Amex grouping and Mastercard 2-series
+        assert_eq!(kinds("3782 822463 10005"), vec![PiiKind::CardNumber]);
+        assert_eq!(kinds("2221000000000009"), vec![PiiKind::CardNumber]);
     }
 
     #[test]
