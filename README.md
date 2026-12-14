@@ -41,7 +41,7 @@ $ curl localhost:8080/v1/messages -H 'content-type: application/json' \
 
 ```json
 {"seq":0,"ts":"2026-12-14T15:02:50.588Z","event":"egress","request_id":"0da95cac6e3cf934",
- "detail":{"body_kind":"json","masked":{"card_number":1,"phone":1,"rrn":1},"method":"POST","path":"/v1/messages",...},
+ "detail":{"body_kind":"json","masked":{"body":{"card_number":1,"phone":1,"rrn":1},"headers":{},"url":{}},"method":"POST","path":"/v1/messages",...},
  "prev_hash":"0000…0000","hash":"f60d80c5…4ec8"}
 ```
 
@@ -105,12 +105,33 @@ flowchart LR
 
 **감사로그.** JSON Lines, 각 항목의 `hash = SHA-256(hash 필드를 뺀 정규화 JSON)`,
 `prev_hash`로 연결. 중간 수정·삭제·순서 변경을 검출하고, 체인이 깨진 로그에는 이어 쓰기를
-거부합니다. 꼬리 절단은 파일만으로 알 수 없으므로 head hash를 외부(WORM 스토리지 등)에
-앵커링해야 하며, Merkle 체크포인트가 다음 단계입니다.
+거부합니다. 꼬리 절단이나 로그 전체를 새로 만드는 위조는 파일만으로 알 수 없으므로, head hash를
+주기적으로 외부(WORM 스토리지, 티켓 등)에 기록해 두고 `verify-audit --anchor <hash>`로 확인합니다.
+앵커로 기록한 항목이 체인에서 사라졌으면 실패합니다. Merkle 체크포인트와 포함 증명이 다음 단계입니다.
 
-**Fail-closed 프록시.** UTF-8이 아닌 본문은 검사할 수 없으므로 `415`로 차단하고 기록,
-크기 초과는 `413`, 감사로그 쓰기 실패 시 `503`으로 아무것도 내보내지 않습니다.
-쿼리스트링은 식별자를 담을 수 있어 감사로그에 남기지 않습니다.
+**검사 범위는 본문만이 아닙니다.** 개인정보는 `/customers/900101-1234567`처럼 URL 경로에도,
+`?mail=hong%40bank.kr`처럼 인코딩된 쿼리에도, `X-Customer-Phone` 같은 사용자 정의 헤더에도 실립니다.
+OTV는 다음을 모두 검사합니다.
+
+| 위치 | 처리 |
+|---|---|
+| URL 경로 | 세그먼트별 percent-decode 후 마스킹, 바뀐 세그먼트만 다시 인코딩 |
+| 쿼리 | 파라미터 값별 form-decode 후 마스킹, 아무것도 없으면 원문 그대로 |
+| 헤더 | 값 마스킹. `Authorization`, `Cookie`, `X-Api-Key` 같은 자격증명은 건드리지 않음 |
+| 본문 | JSON이면 문자열 값을 재귀로, 아니면 텍스트 전체 |
+
+**Fail-closed 프록시.** 검사할 수 없는 것은 내보내지 않습니다.
+
+| 상황 | 응답 |
+|---|---|
+| UTF-8이 아닌 본문(바이너리, 압축) | `415` + 차단 기록 |
+| 보이는 ASCII가 아닌 헤더 값 | `400` + 차단 기록 |
+| 본문 크기 초과 | `413` |
+| 감사로그 쓰기 실패 | `503`, 업스트림 호출 안 함 |
+| 업스트림의 3xx 리다이렉트 | 따라가지 않고 그대로 반환(다른 호스트로 튕겨 보내기 방지) |
+
+업스트림 호출은 연결 10초, 전체 300초(`OTV_TIMEOUT_SECS`) 제한이 있고, 감사로그의 경로는
+마스킹된 값만, 쿼리스트링은 아예 남기지 않습니다.
 
 ## 탐지 성능 벤치마크
 
@@ -153,31 +174,45 @@ CI는 이 코퍼스에서 종류별 재현율 0.995, 정밀도 0.98 아래로 �
 | 위협 | 대응 |
 |---|---|
 | 개발자가 고객정보를 프롬프트에 그대로 넣음 | 본문 전체 재귀 마스킹 |
-| 바이너리/압축 본문으로 우회 | 검사 불가 본문 차단 |
+| 경로·쿼리·헤더에 식별자를 실어 우회 | URL·헤더 디코딩 후 마스킹 |
+| 바이너리/압축 본문, 이상한 헤더 바이트로 우회 | 검사 불가 요청 차단 |
+| 업스트림 리다이렉트로 다른 호스트에 전달 | 리다이렉트 미추적 |
 | 사고 후 로그 조작 | 해시체인 검증, 깨진 체인에 append 거부 |
+| 로그 꼬리 절단·전체 재작성 | 외부 앵커 대조(`--anchor`) |
 | 볼트 암호문 교체·변조 | GCM 인증 + 토큰 AAD 바인딩 |
 | 볼트 유출 시 토큰↔원문 추측 | 랜덤 토큰, 키드 blind index |
 
 범위 밖(로드맵): 응답 본문 검사, 이름·주소 같은 비정형 PII(NER), 계좌번호(은행별 형식),
-TLS 가로채기 방식 forward proxy, KMS/HSM 연동, 볼트 영속화.
+TLS 가로채기 방식 forward proxy, KMS/HSM 연동, 볼트 영속화. 데모에서 보듯 이름 "홍길동"은 아직
+지워지지 않습니다. 취약점 제보는 [SECURITY.md](SECURITY.md)를 보세요.
 
 ## 빠른 시작
 
 ```bash
+./examples/demo.sh                         # 1분 데모: 마스킹 → 감사로그 → 조작 탐지 → 앵커 검증
+docker compose up --build                  # 프록시 + 에코 업스트림, :8080
 cargo test --workspace                     # 단위·E2E·벤치 회귀 테스트
 echo "연락처 010-1234-5678" | cargo run -q -p otv-proxy -- scan --mode partial
-cargo run -p otv-proxy -- serve --upstream https://api.example.com
-docker build -t otv-proxy . && docker run -p 8080:8080 -e OTV_UPSTREAM=https://api.example.com otv-proxy
+cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy examples/policy.json
 ```
 
-환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_MAX_BODY`.
+종류별 모드는 JSON 정책 파일로 정합니다([예시](examples/policy.json)).
+
+```json
+{"default": "redact", "overrides": {"card_number": "partial", "email": "partial"}}
+```
+
+환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_POLICY`,
+`OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`.
 
 ## 로드맵
 
-- [ ] Merkle 체크포인트 + 외부 앵커링
+- [x] URL 경로·쿼리·헤더 검사, 리다이렉트 차단, 정책 파일, 외부 앵커 검증
+- [ ] 토큰 재식별(rehydration): LLM 응답 속 토큰을 내부 호출자에게만 원문으로 복원
+- [ ] Merkle 체크포인트 + 포함 증명
 - [ ] Cedar 정책(kind·목적·호출자별 모드, 역토큰화 권한)
 - [ ] KMS/HSM `KeyProvider` 트레이트, 볼트 영속화(PostgreSQL)
-- [ ] 응답 스트림(SSE) 검사, 재식별 위험 경보
+- [ ] 이름·주소 탐지(사전 + 문맥), 응답 스트림(SSE) 검사
 - [x] 탐지 벤치마크(정밀도/재현율) + CI 회귀 기준
 - [ ] 문맥 키워드 점수화로 참조번호 오탐 감소
 - [ ] 계좌번호·여권·운전면허 탐지기

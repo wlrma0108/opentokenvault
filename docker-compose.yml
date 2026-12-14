@@ -1,0 +1,20 @@
+# Local demo: app -> otv-proxy -> echo upstream (shows exactly what would leave).
+#   docker compose up --build
+#   ./examples/demo.sh
+services:
+  upstream:
+    build: .
+    entrypoint: ["/usr/local/bin/otv-proxy", "echo-upstream", "--listen", "0.0.0.0:9999"]
+  otv-proxy:
+    build: .
+    depends_on: [upstream]
+    environment:
+      OTV_UPSTREAM: http://upstream:9999
+      OTV_POLICY: /etc/otv/policy.json
+    volumes:
+      - ./examples/policy.json:/etc/otv/policy.json:ro
+      - otv-audit:/data
+    ports:
+      - "8080:8080"
+volumes:
+  otv-audit:
