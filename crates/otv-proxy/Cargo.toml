@@ -1,0 +1,28 @@
+[package]
+name = "otv-proxy"
+description = "OpenTokenVault egress proxy: redacts personal/financial data before it leaves for LLM/SaaS APIs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "otv-proxy"
+path = "src/main.rs"
+
+[dependencies]
+otv-core = { path = "../otv-core" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

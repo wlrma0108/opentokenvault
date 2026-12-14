@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/otv-core", "crates/otv-proxy"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/wlrma0108/opentokenvault"
+rust-version = "1.80"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+hmac = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }
+time = { version = "0.3", features = ["formatting"] }

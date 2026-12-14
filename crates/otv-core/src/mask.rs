@@ -1,0 +1,271 @@
+//! Policy-driven masking of text and JSON.
+//!
+//! The **default policy is irreversible redaction** for every kind. Under the
+//! 2026 Korean financial-sector rules that open SaaS/LLM use from internal
+//! networks, sending reversible tokens (pseudonymised data) outside is *not*
+//! automatically exempt, so [`MaskMode::Tokenize`] must be chosen explicitly
+//! per kind after a policy / legal review.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::detect::{Detector, PiiKind};
+use crate::vault::Vault;
+
+/// How a detected value is transformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    /// Replace with `[REDACTED:<KIND>]`. Irreversible. Default.
+    Redact,
+    /// Keep a small, non-identifying part (e.g. card last-4). Irreversible.
+    Partial,
+    /// Replace with a random vault token. Reversible by the vault owner.
+    Tokenize,
+}
+
+/// Per-kind masking policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// Mode applied to kinds not listed in `overrides`.
+    pub default: MaskMode,
+    /// Per-kind exceptions.
+    #[serde(default)]
+    pub overrides: BTreeMap<PiiKind, MaskMode>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            default: MaskMode::Redact,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl Policy {
+    /// Policy applying `mode` to every kind.
+    pub fn uniform(mode: MaskMode) -> Self {
+        Self {
+            default: mode,
+            overrides: BTreeMap::new(),
+        }
+    }
+
+    /// Mode for `kind`.
+    pub fn mode_for(&self, kind: PiiKind) -> MaskMode {
+        self.overrides.get(&kind).copied().unwrap_or(self.default)
+    }
+
+    fn needs_vault(&self) -> bool {
+        self.default == MaskMode::Tokenize
+            || self.overrides.values().any(|m| *m == MaskMode::Tokenize)
+    }
+}
+
+/// Count of masked values per kind.
+pub type MaskStats = BTreeMap<PiiKind, usize>;
+
+/// Error constructing a [`Masker`].
+#[derive(Debug, thiserror::Error)]
+#[error("policy uses tokenize mode but no vault was configured")]
+pub struct MissingVault;
+
+/// Applies a [`Policy`] using a [`Detector`] (and optionally a [`Vault`]).
+pub struct Masker {
+    detector: Detector,
+    policy: Policy,
+    vault: Option<Arc<Vault>>,
+}
+
+impl Masker {
+    /// Build a masker. Fails if the policy tokenizes but no vault is given.
+    pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, MissingVault> {
+        if policy.needs_vault() && vault.is_none() {
+            return Err(MissingVault);
+        }
+        Ok(Self {
+            detector: Detector::new(),
+            policy,
+            vault,
+        })
+    }
+
+    /// The active policy.
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    /// Mask all findings in `text`, accumulating counts into `stats`.
+    pub fn mask_text(&self, text: &str, stats: &mut MaskStats) -> String {
+        let findings = self.detector.scan(text);
+        if findings.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for f in findings {
+            out.push_str(&text[last..f.start]);
+            out.push_str(&self.replace(f.kind, &text[f.start..f.end]));
+            *stats.entry(f.kind).or_default() += 1;
+            last = f.end;
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
+    /// Mask every string value (recursively) in a JSON document in place.
+    /// Object keys are left untouched.
+    pub fn mask_json(&self, value: &mut Value, stats: &mut MaskStats) {
+        match value {
+            Value::String(s) => {
+                let masked = self.mask_text(s, stats);
+                *s = masked;
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| self.mask_json(v, stats)),
+            Value::Object(map) => map.values_mut().for_each(|v| self.mask_json(v, stats)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    fn replace(&self, kind: PiiKind, raw: &str) -> String {
+        match self.policy.mode_for(kind) {
+            MaskMode::Redact => format!("[REDACTED:{}]", kind.label()),
+            MaskMode::Partial => partial(kind, raw),
+            MaskMode::Tokenize => {
+                let vault = self.vault.as_ref().expect("checked in Masker::new");
+                vault.tokenize(kind, &normalize(kind, raw))
+            }
+        }
+    }
+}
+
+/// Canonical form used for tokenization so `4111-1111-…` and `4111 1111 …`
+/// map to the same token.
+fn normalize(kind: PiiKind, raw: &str) -> String {
+    match kind {
+        PiiKind::Email => raw.to_ascii_lowercase(),
+        _ => raw.chars().filter(char::is_ascii_digit).collect(),
+    }
+}
+
+fn partial(kind: PiiKind, raw: &str) -> String {
+    match kind {
+        // 900101-1****** : keep birth date + sex digit (common KR display format)
+        PiiKind::Rrn => mask_digits_after(raw, 7),
+        // keep last 4 digits only (PCI DSS allows BIN+last4, we keep less)
+        PiiKind::CardNumber => {
+            let total = raw.chars().filter(char::is_ascii_digit).count();
+            mask_digits_where(raw, |i| i < total.saturating_sub(4))
+        }
+        // 010-****-5678
+        PiiKind::Phone => {
+            let total = raw.chars().filter(char::is_ascii_digit).count();
+            mask_digits_where(raw, |i| i >= 3 && i < total.saturating_sub(4))
+        }
+        // h***@example.com
+        PiiKind::Email => match raw.split_once('@') {
+            Some((local, domain)) => {
+                let first: String = local.chars().take(1).collect();
+                format!("{first}***@{domain}")
+            }
+            None => "[REDACTED:EMAIL]".into(),
+        },
+    }
+}
+
+fn mask_digits_after(raw: &str, keep: usize) -> String {
+    mask_digits_where(raw, |i| i >= keep)
+}
+
+fn mask_digits_where(raw: &str, mask: impl Fn(usize) -> bool) -> String {
+    let mut i = 0;
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_digit() {
+                let m = mask(i);
+                i += 1;
+                if m {
+                    '*'
+                } else {
+                    c
+                }
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::Kek;
+    use serde_json::json;
+
+    const SAMPLE: &str =
+        "고객 홍길동 900101-1234567, 카드 4111-1111-1111-1111, 010-1234-5678, hong@bank.co.kr";
+
+    #[test]
+    fn default_policy_redacts_everything() {
+        let m = Masker::new(Policy::default(), None).unwrap();
+        let mut st = MaskStats::new();
+        let out = m.mask_text(SAMPLE, &mut st);
+        assert_eq!(
+            out,
+            "고객 홍길동 [REDACTED:RRN], 카드 [REDACTED:CARD], [REDACTED:PHONE], [REDACTED:EMAIL]"
+        );
+        assert_eq!(st.values().sum::<usize>(), 4);
+    }
+
+    #[test]
+    fn partial_masking_formats() {
+        let m = Masker::new(Policy::uniform(MaskMode::Partial), None).unwrap();
+        let out = m.mask_text(SAMPLE, &mut MaskStats::new());
+        assert_eq!(
+            out,
+            "고객 홍길동 900101-1******, 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
+        );
+    }
+
+    #[test]
+    fn tokenize_requires_vault_and_normalizes() {
+        assert!(Masker::new(Policy::uniform(MaskMode::Tokenize), None).is_err());
+        let vault = Arc::new(Vault::new(Kek::generate(), [1u8; 32]));
+        let mut policy = Policy::default();
+        policy
+            .overrides
+            .insert(PiiKind::CardNumber, MaskMode::Tokenize);
+        let m = Masker::new(policy, Some(vault.clone())).unwrap();
+        let a = m.mask_text("4111-1111-1111-1111", &mut MaskStats::new());
+        let b = m.mask_text("4111 1111 1111 1111", &mut MaskStats::new());
+        assert_eq!(a, b);
+        assert_eq!(vault.detokenize(&a).unwrap().as_str(), "4111111111111111");
+        // other kinds still follow the (redact) default
+        assert_eq!(
+            m.mask_text("a@b.io", &mut MaskStats::new()),
+            "[REDACTED:EMAIL]"
+        );
+    }
+
+    #[test]
+    fn json_strings_are_masked_recursively() {
+        let m = Masker::new(Policy::default(), None).unwrap();
+        let mut doc = json!({
+            "model": "some-llm",
+            "messages": [{"role": "user", "content": SAMPLE}],
+            "metadata": {"n": 3, "tags": ["010-9999-8888"]},
+            "900101-1234567": true
+        });
+        let mut st = MaskStats::new();
+        m.mask_json(&mut doc, &mut st);
+        let s = doc.to_string();
+        assert!(!s.contains("4111-1111"));
+        assert!(!s.contains("010-9999-8888"));
+        assert_eq!(doc["metadata"]["n"], 3);
+        assert_eq!(st[&PiiKind::Phone], 2);
+    }
+}
