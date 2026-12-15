@@ -195,6 +195,57 @@ fn gen_email(rng: &mut StdRng) -> String {
     )
 }
 
+// ---------- evasions: same identifiers, written to slip past naive regexes ----------
+
+fn fullwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Returns (kind, text). Every variant is something an LLM reads exactly like
+/// the plain form: Unicode dashes, fullwidth forms, zero-width characters,
+/// no-break spaces, or the international phone prefix.
+fn gen_evasion(rng: &mut StdRng) -> (PiiKind, String) {
+    match rng.gen_range(0..7) {
+        0 => (PiiKind::Rrn, gen_rrn_dashed(rng).replace('-', "\u{2013}")), // en dash
+        1 => (PiiKind::Rrn, fullwidth(&gen_rrn_dashed(rng))),
+        2 => {
+            let r = gen_rrn_dashed(rng);
+            (PiiKind::Rrn, format!("{}\u{200B}{}", &r[..3], &r[3..])) // zero-width space
+        }
+        3 => {
+            let c = gen_card(rng).replace([' ', '-'], "");
+            let g: Vec<&str> = (0..c.len())
+                .step_by(4)
+                .map(|i| &c[i..(i + 4).min(c.len())])
+                .collect();
+            (PiiKind::CardNumber, g.join("\u{00A0}")) // no-break spaces
+        }
+        4 => {
+            let p = format!("010-{}-{}", digits(rng, 4), digits(rng, 4));
+            (PiiKind::Phone, format!("+82-{}", &p[1..])) // +82-10-xxxx-xxxx
+        }
+        5 => (
+            PiiKind::Phone,
+            fullwidth(&format!("010-{}-{}", digits(rng, 4), digits(rng, 4))),
+        ),
+        _ => (PiiKind::Email, fullwidth(&gen_email(rng))),
+    }
+}
+
+fn gen_rrn_dashed(rng: &mut StdRng) -> String {
+    loop {
+        let r = gen_rrn(rng);
+        if r.contains('-') {
+            return r;
+        }
+    }
+}
+
 // ---------- hard negatives ----------
 
 fn neg_bad_date_rrn(rng: &mut StdRng) -> String {
@@ -347,6 +398,19 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         }
     }
     for _ in 0..per_class {
+        let (kind, v) = gen_evasion(&mut rng);
+        let (text, at) = wrap(&mut rng, &v);
+        out.push(Sample {
+            text,
+            labels: vec![Label {
+                kind,
+                start: at,
+                end: at + v.len(),
+            }],
+            source: "evasion",
+        });
+    }
+    for _ in 0..per_class {
         // "이름 RRN / 카드 CARD / 연락처 PHONE / EMAIL" in one line, with an
         // account number and amount mixed in as distractors.
         let mut text = String::from("고객 홍길동 ");
@@ -443,6 +507,8 @@ pub struct Report {
     pub per_kind: BTreeMap<PiiKind, Counts>,
     /// Micro-averaged totals.
     pub total: Counts,
+    /// Recall per generator that has labels (e.g. `evasion`).
+    pub recall_by_source: BTreeMap<&'static str, Counts>,
     /// FP count per generator (where false positives come from).
     pub fp_by_source: BTreeMap<&'static str, usize>,
     /// Up to 3 example errors per (error type, kind, source).
@@ -466,6 +532,7 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
         .map(|k| (*k, Counts::default()))
         .collect();
     let mut fp_by_source = BTreeMap::new();
+    let mut recall_by_source: BTreeMap<&'static str, Counts> = BTreeMap::new();
     let mut examples = Vec::new();
     let mut bytes = 0;
 
@@ -480,10 +547,13 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
                 .iter()
                 .any(|x| x.kind == l.kind && x.start == l.start && x.end == l.end);
             let c = per_kind.get_mut(&l.kind).expect("all kinds present");
+            let rs = recall_by_source.entry(s.source).or_default();
             if hit {
                 c.tp += 1;
+                rs.tp += 1;
             } else {
                 c.fn_ += 1;
+                rs.fn_ += 1;
                 if keep(&examples, "fn", l.kind, s.source) {
                     examples.push(Miss {
                         what: "fn",
@@ -523,6 +593,7 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
         bytes,
         per_kind,
         total,
+        recall_by_source,
         fp_by_source,
         examples,
         elapsed,
