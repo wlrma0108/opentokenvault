@@ -7,10 +7,14 @@
 **금융권 내부망 → 외부 LLM/SaaS 호출 사이에 두는 개인(신용)정보 마스킹 Egress 프록시**와,
 그 밑을 받치는 Rust 토큰화 코어·위변조 탐지 감사로그입니다.
 
-> A Rust egress proxy that strips Korean personal & financial identifiers
-> (주민등록번호, card PAN, phone, e-mail) from requests before they reach
-> external LLM / SaaS APIs, with a reversible AES-GCM tokenization vault and
-> a hash-chained, tamper-evident audit log.
+> **In English.** A drop-in Rust egress proxy for Korean financial institutions
+> that now may call LLM/SaaS APIs from internal networks. It strips resident
+> registration numbers, card PANs, bank account numbers, phone numbers and
+> e-mails from the URL, headers and body before a request leaves, refuses what
+> it cannot inspect (fail-closed), resists Unicode look-alike evasion
+> (fullwidth digits, en dashes, zero-width spaces), and writes a hash-chained,
+> externally anchorable audit log that contains counts, never content.
+> Detection quality is measured on a labeled 28k-sentence corpus in CI.
 
 ## 왜 필요한가
 
@@ -81,7 +85,12 @@ flowchart LR
 | 주민/외국인등록번호 | 실제 존재하는 생년월일(윤년 포함), 7번째 자리 1~8 |
 | 카드번호 | 카드식 그룹 배치, 발급사 IIN·길이 표, Luhn |
 | 휴대전화 | 010/011/016~019, `+82` 국제 표기 |
-| 이메일 | local@domain.tld |
+| 이메일 | local@domain.tld. 숫자가 섞인 주소(`01012345678@x.kr`)도 주소 전체를 하나로 |
+| 계좌번호 | 10~14자리, 대시로 나뉜 1~4개 숫자 묶음. **앞 24자 안에 금융 키워드**(계좌, 입금, 이체, 은행명, account 등)가 있고 그 사이에 다른 숫자가 없을 때만 |
+
+계좌번호는 은행마다 형식이 달라 숫자 모양만으로는 주문번호·참조번호와 구별할 수 없습니다. 그래서
+문맥 키워드를 필수로 둡니다. 정규식이 길게 잡은 가짜 후보를 버리면 한 글자 뒤부터 다시 찾고, 숫자
+묶음 단위로만 범위를 잡습니다. 이렇게 해야 겹쳐 시작하는 진짜 번호를 놓치지 않습니다.
 
 2020년 10월 이후 발급된 주민등록번호는 뒷자리가 임의번호라 기존 체크섬이 맞지 않습니다.
 체크섬으로 거르면 최근 발급 번호를 놓치므로 필터로 쓰지 않고 참고 함수로만 제공합니다.
@@ -93,6 +102,10 @@ flowchart LR
 모든 유니코드 대시를 `-`로, 특수 공백을 일반 공백으로 바꾸고 보이지 않는 문자는 지운 뒤 매칭합니다.
 찾은 위치는 원문 바이트 범위로 되돌려 마스킹하므로 숨은 문자도 함께 지워집니다. 정규화할 게 없는
 입력(한글 포함 대부분)은 복사 없이 그대로 씁니다.
+
+**주민등록번호는 부분 마스킹 금지.** `900101-1******`은 화면 표시용으로 흔하지만 생년월일과 성별이
+그대로 남습니다. 외부 반출 경로에서는 `partial`을 정책으로 지정하면 기동을 거부하고(`--mode partial`은
+주민번호만 자동으로 `redact`), `redact`나 `tokenize`만 허용합니다.
 
 **기본은 비가역 마스킹.** `redact`(기본) · `partial`(`****-****-****-1111`) ·
 `tokenize` 세 모드가 있고, 외부로 가역 토큰을 내보내는 `tokenize`는 명시적으로 켜야 합니다.
@@ -146,11 +159,11 @@ OTV는 다음을 모두 검사합니다.
 
 ## 탐지 성능 벤치마크
 
-[`otv-bench`](crates/otv-bench)는 고정 시드로 라벨링된 합성 코퍼스(26,000문장, 약 1.4 MB)를 만들어
-종류별 정밀도·재현율을 잽니다. 정답 위치와 종류가 정확히 일치해야 TP로 칩니다. 양성 4종과
-**우회 표기** 1종(유니코드 대시, 전각, 폭 없는 공백, NBSP, `+82`) 외에 **까다로운 음성** 7종을
-섞습니다: 날짜가 틀린 주민번호 형태, Luhn 실패 카드번호, 유선·대표번호, 은행 계좌번호, 20~24자리
-주문번호, 임의의 13~19자리 참조번호, 날짜·금액·타임스탬프.
+[`otv-bench`](crates/otv-bench)는 고정 시드로 라벨링된 합성 코퍼스(28,000문장, 약 1.5 MB)를 만들어
+종류별 정밀도·재현율을 잽니다. 정답 위치와 종류가 정확히 일치해야 TP로 칩니다. 양성 5종(계좌번호는
+키워드 문맥과 함께)과 **우회 표기** 1종(유니코드 대시, 전각, 폭 없는 공백, NBSP, `+82`) 외에
+**까다로운 음성** 7종을 섞습니다: 날짜가 틀린 주민번호 형태, Luhn 실패 카드번호, 유선·대표번호,
+키워드 없는 계좌번호 모양 숫자, 20~24자리 주문번호, 임의의 13~19자리 참조번호, 날짜·금액·타임스탬프.
 
 ```console
 $ cargo run --release -p otv-bench            # 클래스당 2,000건, seed 20261214
@@ -158,13 +171,14 @@ $ cargo run --release -p otv-bench            # 클래스당 2,000건, seed 2026
 
 | kind | TP | FP | FN | precision | recall | F1 |
 |---|---:|---:|---:|---:|---:|---:|
-| RRN | 4906 | 10 | 0 | 0.9980 | 1.0000 | 0.9990 |
-| Card | 4262 | 30 | 0 | 0.9930 | 1.0000 | 0.9965 |
-| Phone | 4572 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
-| Email | 4260 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
-| **micro avg** | 18000 | 40 | 0 | **0.9978** | **1.0000** | **0.9989** |
+| RRN | 4902 | 10 | 0 | 0.9980 | 1.0000 | 0.9990 |
+| Card | 4270 | 30 | 0 | 0.9930 | 1.0000 | 0.9965 |
+| Phone | 4543 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
+| Email | 4285 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
+| Account | 4000 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
+| **micro avg** | 22000 | 40 | 0 | **0.9982** | **1.0000** | **0.9991** |
 
-처리량은 단일 스레드 약 70 MiB/s입니다(CI 러너가 아니라 개발 컨테이너에서 측정).
+처리량은 단일 스레드 약 47 MiB/s입니다(CI 러너가 아니라 개발 컨테이너에서 측정).
 
 **우회 표기 재현율 0 → 1.0.** 정규화를 넣기 전 탐지기는 우회 표기 2,000건을 **한 건도** 잡지 못했습니다
 (전체 재현율 0.889). 정규화 후 2,000건을 모두 잡고, 오탐은 늘지 않았습니다.
@@ -183,6 +197,26 @@ $ cargo run --release -p otv-bench            # 클래스당 2,000건, seed 2026
 
 CI는 이 코퍼스에서 종류별 재현율 0.995, 정밀도 0.98, 우회 표기 재현율 0.995 아래로 떨어지거나 구조적
 음성에서 오탐이 한 건이라도 나오면 실패합니다(`crates/otv-bench/tests/regression.rs`).
+
+**속성 기반 테스트.** 예제 테스트와 별개로 [proptest](crates/otv-core/tests/robustness.rs)가 숫자,
+구분자, 전각·보이지 않는 문자, 한글, 이모지를 무작위로 섞은 입력에 대해 다음을 확인합니다. 패닉이 나지
+않는다. 모든 위치가 UTF-8 경계에 있다. **한 번 마스킹한 결과를 다시 마스킹해도 바뀌지 않는다**(남은
+식별자가 없다). 이 마지막 성질 하나로 예제 테스트가 놓친 결함 6건을 찾았고, 찾은 입력은 고정 회귀
+테스트로 남겼습니다.
+
+## 다른 도구와 비교
+
+| | OTV | [Microsoft Presidio](https://presidio.dataprivacystack.org/supported_entities/) |
+|---|---|---|
+| 형태 | 코드 수정 없이 끼우는 HTTP 프록시 | 앱에서 호출하는 분석·익명화 라이브러리/서비스 |
+| 한국 식별자 | 주민·외국인등록번호, 카드, 계좌(문맥), 휴대전화 | `KR_RRN`, `KR_FRN`, `KR_PASSPORT`, `KR_DRIVER_LICENSE`, `KR_BRN` |
+| 우회 표기(전각·대시·폭 없는 공백) | 정규화 후 탐지, CI로 재현율 검증 | 별도 보장 없음 |
+| 검사 불가 요청 | 차단(fail-closed) | 호출하는 쪽이 결정 |
+| 감사 | 해시체인 + 외부 앵커 | 없음 |
+| 이름·주소(NER) | 아직 없음 | spaCy 등 NER 기반 지원 |
+
+Presidio는 한국 식별자 종류가 더 많고 NER로 이름까지 잡습니다. OTV의 몫은 **반출 지점의 강제 통제**와
+**우회 내성·감사 증거**입니다. 같은 코퍼스로 두 도구의 재현율을 비교하는 실험이 로드맵 1순위입니다.
 
 ## 위협 모델 (MVP 범위)
 
@@ -221,7 +255,36 @@ cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy exam
 ```
 
 환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_POLICY`,
-`OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`.
+`OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`, `OTV_LOG_FORMAT=json`, `OTV_ALLOW_EPHEMERAL_VAULT`.
+
+## 운영과 배포
+
+| 항목 | 제공 |
+|---|---|
+| 헬스체크 | `/_otv/healthz`, 컨테이너용 `otv-proxy health`(distroless에 curl이 없어서) |
+| 메트릭 | `/_otv/metrics` (Prometheus): 전달 수, 사유별 차단 수, 종류별 마스킹 수, 업스트림 오류·대기 시간. 내용은 절대 포함하지 않음 |
+| 로그 | stderr, `OTV_LOG_FORMAT=json`이면 한 줄에 JSON 하나 |
+| 종료 | SIGTERM·Ctrl-C에 새 연결을 받지 않고 처리 중인 요청을 끝낸 뒤 종료 |
+| 이미지 | distroless nonroot(uid 65532), 감사 볼륨 `/data` 소유권 설정, 의존성 레이어 캐시, `HEALTHCHECK` |
+| CI | 이미지를 빌드해 실제로 띄우고 마스킹·메트릭·SIGTERM 종료·감사로그 검증까지 확인 |
+| 공급망 | Dependabot(cargo, actions, docker), cargo-audit |
+
+[`deploy/k8s/otv-proxy.yaml`](deploy/k8s/otv-proxy.yaml)은 배포 예시입니다. 핵심은 **NetworkPolicy**입니다.
+앱 네임스페이스는 프록시와 DNS로만 나갈 수 있고, 프록시는 승인된 벤더 대역으로만 나갈 수 있습니다. 이 통제가
+없으면 앱이 LLM API를 직접 호출해 프록시를 건너뛸 수 있습니다. 감사로그는 파일 하나에 한 writer만 쓰므로
+Deployment 대신 StatefulSet으로 파드마다 볼륨을 두고, 각 파드의 head hash를 외부에 앵커링합니다.
+
+## 금융 규제 관점 메모
+
+법률 자문이 아니라 설계 근거입니다.
+
+- **주민등록번호**는 고유식별정보라서 부분 마스킹도 외부 반출을 허용하지 않습니다(위 정책 검증).
+- **감사로그 보관**: 개인정보의 안전성 확보조치 기준 제8조는 접속기록을 1년 이상 보관하게 하고,
+  고유식별정보·민감정보를 처리하거나 정보주체가 5만 명 이상이면 2년 이상 보관하게 합니다. 점검 주기는
+  2025년 10월 31일 개정 이후 내부 관리계획으로 정하게 되어 있습니다(이전에는 월 1회 이상).
+  `verify-audit --anchor`를 그 점검 절차에 넣는 것을 권장합니다.
+- **마스킹 ≠ 익명처리**: OTV는 정형 식별자를 지울 뿐입니다. 이름·주소·자유서술 속 맥락으로 재식별될 수
+  있으므로, 출력물을 익명정보로 간주하지 말고 하나의 기술적 보호조치로 다뤄야 합니다.
 
 ## 로드맵
 
@@ -233,7 +296,10 @@ cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy exam
 - [ ] 이름·주소 탐지(사전 + 문맥), 응답 스트림(SSE) 검사
 - [x] 탐지 벤치마크(정밀도/재현율) + CI 회귀 기준
 - [ ] 문맥 키워드 점수화로 참조번호 오탐 감소
-- [ ] 계좌번호·여권·운전면허 탐지기
+- [x] 계좌번호(문맥 키워드), 속성 기반 테스트, 메트릭·헬스체크·컨테이너 스모크 테스트
+- [ ] 같은 코퍼스로 Presidio와 재현율 비교
+- [ ] 여권·운전면허·사업자등록번호 탐지기
+- [ ] 감사로그 그룹 커밋(배치 fsync)
 - [ ] 키 교체 시 재토큰화 배치
 
 ## License

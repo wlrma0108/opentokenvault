@@ -71,8 +71,16 @@ pub type MaskStats = BTreeMap<PiiKind, usize>;
 
 /// Error constructing a [`Masker`].
 #[derive(Debug, thiserror::Error)]
-#[error("policy uses tokenize mode but no vault was configured")]
-pub struct MissingVault;
+pub enum PolicyError {
+    /// The policy tokenizes but no vault was given.
+    #[error("policy uses tokenize mode but no vault was configured")]
+    MissingVault,
+    /// `partial` for 주민등록번호 keeps birth date and sex (`900101-1******`).
+    /// That is still personal data and part of a 고유식별정보, so it is not
+    /// allowed for egress.
+    #[error("partial masking is not allowed for RRN: birth date and sex digit would remain; use redact or tokenize")]
+    RrnPartial,
+}
 
 /// Applies a [`Policy`] using a [`Detector`] (and optionally a [`Vault`]).
 pub struct Masker {
@@ -82,10 +90,14 @@ pub struct Masker {
 }
 
 impl Masker {
-    /// Build a masker. Fails if the policy tokenizes but no vault is given.
-    pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, MissingVault> {
+    /// Build a masker. Fails if the policy tokenizes but no vault is given,
+    /// or asks for partial masking of RRNs.
+    pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, PolicyError> {
         if policy.needs_vault() && vault.is_none() {
-            return Err(MissingVault);
+            return Err(PolicyError::MissingVault);
+        }
+        if policy.mode_for(PiiKind::Rrn) == MaskMode::Partial {
+            return Err(PolicyError::RrnPartial);
         }
         Ok(Self {
             detector: Detector::new(),
@@ -184,10 +196,16 @@ fn normalize(kind: PiiKind, raw: &str) -> String {
 
 fn partial(kind: PiiKind, raw: &str) -> String {
     match kind {
-        // 900101-1****** : keep birth date + sex digit (common KR display format)
-        PiiKind::Rrn => mask_digits_after(raw, 7),
+        // Unreachable through `Masker::new` (RRN partial is rejected); kept
+        // total so the function stays safe if called directly.
+        PiiKind::Rrn => mask_digits_after(raw, 0),
         // keep last 4 digits only (PCI DSS allows BIN+last4, we keep less)
         PiiKind::CardNumber => {
+            let total = raw.chars().filter(char::is_ascii_digit).count();
+            mask_digits_where(raw, |i| i < total.saturating_sub(4))
+        }
+        // ***-***-**6789
+        PiiKind::AccountNumber => {
             let total = raw.chars().filter(char::is_ascii_digit).count();
             mask_digits_where(raw, |i| i < total.saturating_sub(4))
         }
@@ -253,11 +271,17 @@ mod tests {
 
     #[test]
     fn partial_masking_formats() {
-        let m = Masker::new(Policy::uniform(MaskMode::Partial), None).unwrap();
+        assert!(matches!(
+            Masker::new(Policy::uniform(MaskMode::Partial), None),
+            Err(PolicyError::RrnPartial)
+        ));
+        let mut policy = Policy::uniform(MaskMode::Partial);
+        policy.overrides.insert(PiiKind::Rrn, MaskMode::Redact);
+        let m = Masker::new(policy, None).unwrap();
         let out = m.mask_text(SAMPLE, &mut MaskStats::new());
         assert_eq!(
             out,
-            "고객 홍길동 900101-1******, 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
+            "고객 홍길동 [REDACTED:RRN], 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
         );
     }
 

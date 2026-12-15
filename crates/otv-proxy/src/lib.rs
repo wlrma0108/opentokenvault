@@ -20,6 +20,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod metrics;
+
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
@@ -45,6 +47,8 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     /// Maximum request body size in bytes.
     pub max_body: usize,
+    /// Counters exposed at `/_otv/metrics`.
+    pub metrics: Arc<metrics::Metrics>,
 }
 
 /// HTTP client with the proxy's security defaults: no redirects (a 3xx is
@@ -64,6 +68,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/_otv/healthz",
             get(|| async { Json(json!({"status": "ok"})) }),
+        )
+        .route(
+            "/_otv/metrics",
+            get(|State(st): State<AppState>| async move {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+                    st.metrics.render(),
+                )
+            }),
         )
         .fallback(forward)
         .with_state(state)
@@ -199,6 +212,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             &request_id,
             json!({"method": parts.method.as_str(), "path": path_only, "reason": "uninspectable_header", "header": name}),
         );
+        st.metrics.blocked("uninspectable_header");
         return error(
             StatusCode::BAD_REQUEST,
             &request_id,
@@ -209,11 +223,17 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let bytes = match to_bytes(body, st.max_body).await {
         Ok(b) => b,
         Err(_) => {
+            let _ = st.audit.append(
+                "egress_blocked",
+                &request_id,
+                json!({"method": parts.method.as_str(), "path": path_only, "reason": "body_too_large"}),
+            );
+            st.metrics.blocked("body_too_large");
             return error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &request_id,
                 "request body too large",
-            )
+            );
         }
     };
 
@@ -227,6 +247,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                 &request_id,
                 json!({"method": parts.method.as_str(), "path": path_only, "reason": "non_text_body"}),
             );
+            st.metrics.blocked("non_text_body");
             return error(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 &request_id,
@@ -262,6 +283,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                         &request_id,
                         json!({"method": parts.method.as_str(), "path": path_only, "reason": "unparsable_json"}),
                     );
+                    st.metrics.blocked("unparsable_json");
                     return error(
                         StatusCode::BAD_REQUEST,
                         &request_id,
@@ -285,6 +307,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     });
     if let Err(e) = st.audit.append("egress", &request_id, detail) {
         tracing::error!(%request_id, error = %e, "audit append failed; refusing to forward");
+        st.metrics.blocked("audit_unavailable");
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             &request_id,
@@ -295,6 +318,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     tracing::info!(%request_id, method = %parts.method, path = %path_only, masked = total, "egress");
 
     let url = format!("{}{}", st.upstream, path_q);
+    let started = std::time::Instant::now();
     let upstream = st
         .client
         .request(parts.method.clone(), url)
@@ -307,6 +331,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(%request_id, error = %e, "upstream error");
+            st.metrics.upstream_error();
             return error(
                 StatusCode::BAD_GATEWAY,
                 &request_id,
@@ -315,6 +340,8 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
     };
 
+    st.metrics
+        .forwarded(&[&stats, &url_stats, &header_stats], started.elapsed());
     let status = resp.status();
     let mut rh = resp.headers().clone();
     strip_hop_by_hop(&mut rh);

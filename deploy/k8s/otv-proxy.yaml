@@ -1,0 +1,102 @@
+# Example only (not a Helm chart). Review CIDRs, image and storage class.
+# Pattern: apps in namespace `apps` may reach the internet ONLY through
+# otv-proxy; otv-proxy may reach ONLY the approved LLM/SaaS endpoint.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: otv-policy, namespace: otv }
+data:
+  policy.json: |
+    {"default": "redact", "overrides": {"card_number": "partial", "email": "partial"}}
+---
+# StatefulSet, not Deployment: each replica keeps its own hash-chained audit
+# log on its own volume (the log takes an exclusive lock; replicas must not
+# share one file). Ship each pod's log and anchor its head hash externally.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: otv-proxy, namespace: otv }
+spec:
+  serviceName: otv-proxy
+  replicas: 2
+  selector: { matchLabels: { app: otv-proxy } }
+  template:
+    metadata: { labels: { app: otv-proxy } }
+    spec:
+      terminationGracePeriodSeconds: 330   # > OTV_TIMEOUT_SECS: let in-flight LLM calls finish
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: otv-proxy
+          image: ghcr.io/wlrma0108/otv-proxy:0.1.0   # pin by digest in production
+          env:
+            - { name: OTV_UPSTREAM, value: "https://api.llm-vendor.example" }
+            - { name: OTV_POLICY, value: /etc/otv/policy.json }
+            - { name: OTV_LOG_FORMAT, value: json }
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /_otv/healthz, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /_otv/healthz, port: http }, periodSeconds: 15 }
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: audit, mountPath: /data }
+            - { name: policy, mountPath: /etc/otv, readOnly: true }
+      volumes:
+        - name: policy
+          configMap: { name: otv-policy }
+  volumeClaimTemplates:
+    - metadata: { name: audit }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: 5Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: otv-proxy, namespace: otv }
+spec:
+  selector: { app: otv-proxy }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+# The control that makes the proxy mandatory: without it an app can call the
+# LLM API directly and nothing above matters.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: egress-only-via-otv, namespace: apps }
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: otv } }
+          podSelector: { matchLabels: { app: otv-proxy } }
+      ports: [{ port: 8080, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: otv-proxy-egress, namespace: otv }
+spec:
+  podSelector: { matchLabels: { app: otv-proxy } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: apps } }
+      ports: [{ port: 8080, protocol: TCP }]
+  egress:
+    - to:
+        - ipBlock: { cidr: 203.0.113.0/24 }   # replace with the approved vendor egress range
+      ports: [{ port: 443, protocol: TCP }]
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]

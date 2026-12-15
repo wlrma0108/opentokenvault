@@ -53,7 +53,14 @@ impl PolicyArgs {
         Ok(match &self.policy {
             Some(p) => serde_json::from_slice(&std::fs::read(p)?)
                 .map_err(|e| format!("invalid policy file {}: {e}", p.display()))?,
-            None => Policy::uniform(self.mode.into()),
+            None => {
+                let mut p = Policy::uniform(self.mode.into());
+                // RRN partial keeps birth date + sex digit; never allowed (see PolicyError::RrnPartial)
+                if matches!(self.mode, Mode::Partial) {
+                    p.overrides.insert(otv_core::PiiKind::Rrn, MaskMode::Redact);
+                }
+                p
+            }
         })
     }
 }
@@ -79,6 +86,16 @@ enum Cmd {
         /// Upstream request timeout in seconds (LLM calls can be slow).
         #[arg(long, env = "OTV_TIMEOUT_SECS", default_value_t = 300)]
         timeout_secs: u64,
+        /// Allow `tokenize` with in-memory keys. Tokens then die with the
+        /// process and differ between replicas, so this is for demos only.
+        #[arg(long, env = "OTV_ALLOW_EPHEMERAL_VAULT")]
+        allow_ephemeral_vault: bool,
+    },
+    /// Exit 0 if the proxy at URL answers its health check (for container
+    /// HEALTHCHECK in images without curl).
+    Health {
+        #[arg(long, default_value = "http://127.0.0.1:8080/_otv/healthz")]
+        url: String,
     },
     /// Mask stdin and print the result (counts go to stderr).
     Scan {
@@ -137,9 +154,37 @@ fn demo_vault() -> Arc<Vault> {
     Arc::new(Vault::new(Kek::generate(), idx))
 }
 
+fn tokenizes(policy: &Policy) -> bool {
+    policy.default == MaskMode::Tokenize
+        || policy.overrides.values().any(|m| *m == MaskMode::Tokenize)
+}
+
+/// Ctrl-C locally, SIGTERM from Docker/Kubernetes: stop accepting, finish
+/// in-flight requests (their audit lines are already written).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = term => {},
+    }
+    tracing::info!("shutdown signal received; draining");
+}
+
 fn masker(policy: Policy) -> Result<Masker, Box<dyn std::error::Error>> {
-    let tokenizes = policy.default == MaskMode::Tokenize
-        || policy.overrides.values().any(|m| *m == MaskMode::Tokenize);
+    let tokenizes = tokenizes(&policy);
     if tokenizes {
         tracing::warn!(
             "tokenize mode: reversible tokens will leave the network; ensure policy approval"
@@ -172,12 +217,17 @@ async fn echo(
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Logs go to stderr so `scan` output on stdout stays clean.
-    tracing_subscriber::fmt()
+    // OTV_LOG_FORMAT=json for log shippers (one JSON object per line).
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let builder = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+        .with_env_filter(filter);
+    if std::env::var("OTV_LOG_FORMAT").is_ok_and(|v| v == "json") {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
 
     match Cli::parse().cmd {
         Cmd::Serve {
@@ -187,22 +237,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             policy,
             max_body,
             timeout_secs,
+            allow_ephemeral_vault,
         } => {
             let upstream = check_upstream(&upstream)?;
+            let policy = policy.load()?;
+            if tokenizes(&policy) && !allow_ephemeral_vault {
+                return Err(
+                    "tokenize needs a persistent vault, which is not implemented yet; \
+                    tokens from in-memory keys die with the process and differ per replica. \
+                    Pass --allow-ephemeral-vault for a demo."
+                        .into(),
+                );
+            }
             let audit = Arc::new(otv_core::AuditLog::open(&audit_log)?);
             let state = AppState {
                 client: upstream_client(Duration::from_secs(timeout_secs))?,
                 upstream: upstream.clone(),
-                masker: Arc::new(masker(policy.load()?)?),
+                masker: Arc::new(masker(policy)?),
                 audit: audit.clone(),
                 max_body,
+                metrics: Default::default(),
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, %upstream, audit = %audit_log.display(), head = %audit.head(), "otv-proxy listening");
             axum::serve(listener, router(state))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                .with_graceful_shutdown(shutdown_signal())
                 .await?;
         }
         Cmd::Scan { policy } => {
@@ -223,6 +282,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("TAMPERED: {e}");
                     std::process::exit(2);
                 }
+            }
+        }
+        Cmd::Health { url } => {
+            let ok = reqwest::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()?
+                .get(&url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            if !ok {
+                eprintln!("unhealthy: {url}");
+                std::process::exit(1);
             }
         }
         Cmd::EchoUpstream { listen } => {
