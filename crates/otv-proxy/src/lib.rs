@@ -130,12 +130,12 @@ pub fn mask_path(masker: &Masker, path: &str, stats: &mut MaskStats) -> String {
         .join("/")
 }
 
-/// Mask query parameter values (`application/x-www-form-urlencoded`
-/// decoding). Returns the original string when nothing was found.
+/// Mask query parameter names and values (`application/x-www-form-urlencoded`
+/// decoding). Also used for form-encoded request bodies. Returns the original string when nothing was found.
 pub fn mask_query(masker: &Masker, query: &str, stats: &mut MaskStats) -> String {
     let before: usize = stats.values().sum();
     let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.into_owned(), masker.mask_text(&v, stats)))
+        .map(|(k, v)| (masker.mask_text(&k, stats), masker.mask_text(&v, stats)))
         .collect();
     if stats.values().sum::<usize>() == before {
         return query.to_owned();
@@ -233,12 +233,43 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                 "non-text body cannot be inspected",
             );
         };
-        match serde_json::from_str::<Value>(text) {
-            Ok(mut v) => {
-                st.masker.mask_json(&mut v, &mut stats);
-                (serde_json::to_vec(&v).expect("serializable"), "json")
+        let ctype = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let looks_json = ctype.contains("json")
+            || (ctype.is_empty() || ctype.starts_with("application/octet-stream"))
+                && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
+        if ctype.starts_with("application/x-www-form-urlencoded") {
+            (
+                mask_query(&st.masker, text, &mut stats).into_bytes(),
+                "form",
+            )
+        } else {
+            match serde_json::from_str::<Value>(text) {
+                Ok(mut v) => {
+                    st.masker.mask_json(&mut v, &mut stats);
+                    (serde_json::to_vec(&v).expect("serializable"), "json")
+                }
+                // A JSON body we cannot parse (malformed, or nested past the
+                // parser's depth limit) may hide identifiers in `\uXXXX`
+                // escapes that text matching cannot see: refuse it.
+                Err(_) if looks_json => {
+                    let _ = st.audit.append(
+                        "egress_blocked",
+                        &request_id,
+                        json!({"method": parts.method.as_str(), "path": path_only, "reason": "unparsable_json"}),
+                    );
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        &request_id,
+                        "JSON body could not be parsed for inspection",
+                    );
+                }
+                Err(_) => (st.masker.mask_text(text, &mut stats).into_bytes(), "text"),
             }
-            Err(_) => (st.masker.mask_text(text, &mut stats).into_bytes(), "text"),
         }
     };
 

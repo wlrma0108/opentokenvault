@@ -224,3 +224,64 @@ async fn upstream_redirects_are_not_followed() {
         "the 3xx is handed back, not followed by the proxy"
     );
 }
+
+#[tokio::test]
+async fn form_encoded_bodies_are_decoded_before_matching() {
+    let h = harness().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/form", h.proxy))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("mail=hong%40bank.co.kr&rrn=900101%2D1234567&900101-1234567=x&n=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "3");
+    let echoed: Value = resp.json().await.unwrap();
+    let body = echoed["body"].as_str().unwrap();
+    assert!(!body.contains("900101") && !body.contains("hong"), "{body}");
+    assert!(body.contains("n=1"));
+}
+
+#[tokio::test]
+async fn unparsable_or_too_deep_json_is_refused() {
+    let h = harness().await;
+    // 200 levels of nesting exceed serde_json's recursion limit; the RRN is
+    // hidden in \u escapes that plain-text matching would not see.
+    let deep = format!(
+        "{}\"\\u0039\\u0030\\u0030\\u0031\\u0030\\u0031-1234567\"{}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    for body in [deep, "{\"a\": 9001011234567".to_string()] {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/messages", h.proxy))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert_eq!(log.matches("unparsable_json").count(), 2);
+}
+
+#[tokio::test]
+async fn unicode_lookalikes_do_not_bypass_the_proxy() {
+    let h = harness().await;
+    let req = json!({"content": "주민 ９００１０１－１２３４５６７, 900101\u{2013}1234567, 9001\u{200B}01-1234567, +82-10-1234-5678"});
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/messages", h.proxy))
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "4");
+    let echoed: Value = resp.json().await.unwrap();
+    let sent = echoed["body"].as_str().unwrap();
+    assert_eq!(sent.matches("[REDACTED:RRN]").count(), 3, "{sent}");
+    assert!(
+        sent.contains("[REDACTED:PHONE]") && !sent.contains('\u{200B}'),
+        "{sent}"
+    );
+}

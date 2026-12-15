@@ -51,6 +51,12 @@ pub enum AuditError {
         /// Entries present.
         entries: u64,
     },
+    /// Another process holds the log open for writing.
+    #[error("audit log is locked by another writer")]
+    Locked,
+    /// An earlier write failed; the writer refuses to continue.
+    #[error("an earlier audit write failed; reopen the log to verify and recover")]
+    Failed,
     /// The chain is broken at `line`.
     #[error("line {line}: chain broken: {reason}")]
     Broken {
@@ -188,6 +194,9 @@ struct State {
     file: File,
     next_seq: u64,
     head: String,
+    /// Set after a failed write: the file may end in a torn line, so any
+    /// further append would be unverifiable. Re-open (which verifies) to recover.
+    failed: bool,
 }
 
 /// Writer handle. Verifies the existing chain on open; `Sync`.
@@ -200,21 +209,25 @@ impl AuditLog {
     /// Open (or create) a log. Refuses to append to a broken chain.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AuditError> {
         let path = path.into();
-        let report = if path.exists() {
-            verify(&path)?
-        } else {
-            VerifyReport {
-                entries: 0,
-                head_hash: GENESIS.to_owned(),
-            }
-        };
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600); // audit metadata is still sensitive
+        }
+        let file = opts.open(&path)?;
+        // One writer per file: two processes appending would fork the chain.
+        file.try_lock().map_err(|_| AuditError::Locked)?;
+        // Verify only after taking the lock, so nobody appends in between.
+        let report = verify(&path)?;
         Ok(Self {
             path,
             state: Mutex::new(State {
                 file,
                 next_seq: report.entries,
                 head: report.head_hash,
+                failed: false,
             }),
         })
     }
@@ -232,6 +245,9 @@ impl AuditLog {
         detail: Value,
     ) -> Result<AuditEntry, AuditError> {
         let mut st = self.state.lock().expect("audit mutex poisoned");
+        if st.failed {
+            return Err(AuditError::Failed);
+        }
         let ts = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .expect("formattable");
@@ -247,8 +263,10 @@ impl AuditLog {
         e.hash = e.compute_hash();
         let mut line = serde_json::to_vec(&e).expect("serializable");
         line.push(b'\n');
-        st.file.write_all(&line)?;
-        st.file.sync_data()?;
+        if let Err(e) = st.file.write_all(&line).and_then(|()| st.file.sync_data()) {
+            st.failed = true;
+            return Err(e.into());
+        }
         st.next_seq += 1;
         st.head = e.hash.clone();
         Ok(e)
@@ -294,6 +312,29 @@ mod tests {
         let e = log.append("egress", "req-3", json!({})).unwrap();
         assert_eq!(e.seq, 3);
         assert_eq!(verify(&p).unwrap().entries, 4);
+    }
+
+    #[test]
+    fn second_writer_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let first = AuditLog::open(&p).unwrap();
+        assert!(matches!(AuditLog::open(&p), Err(AuditError::Locked)));
+        drop(first);
+        assert!(AuditLog::open(&p).is_ok(), "lock is released on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        AuditLog::open(&p).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

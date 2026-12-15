@@ -100,6 +100,36 @@ enum Cmd {
     },
 }
 
+/// Validate the upstream base URL. Masked traffic is still business data,
+/// so plain HTTP is only accepted for loopback (demos, sidecars).
+fn check_upstream(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid --upstream {raw:?}: {e}"))?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("--upstream must not contain credentials, a query or a fragment".into());
+    }
+    let loopback = match url.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if loopback => {}
+        "http" => {
+            tracing::warn!(upstream = %url, "upstream is plain HTTP on a non-loopback host; use HTTPS in production")
+        }
+        other => {
+            return Err(format!("--upstream scheme must be http or https, got {other:?}").into())
+        }
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 fn demo_vault() -> Arc<Vault> {
     // MVP: ephemeral keys. Production wiring goes through a KMS/HSM.
     let mut idx = [0u8; 32];
@@ -158,10 +188,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_body,
             timeout_secs,
         } => {
+            let upstream = check_upstream(&upstream)?;
             let audit = Arc::new(otv_core::AuditLog::open(&audit_log)?);
             let state = AppState {
                 client: upstream_client(Duration::from_secs(timeout_secs))?,
-                upstream: upstream.trim_end_matches('/').to_owned(),
+                upstream: upstream.clone(),
                 masker: Arc::new(masker(policy.load()?)?),
                 audit: audit.clone(),
                 max_body,
