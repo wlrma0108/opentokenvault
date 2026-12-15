@@ -9,12 +9,16 @@
 
 > **In English.** A drop-in Rust egress proxy for Korean financial institutions
 > that now may call LLM/SaaS APIs from internal networks. It strips resident
-> registration numbers, card PANs, bank account numbers, phone numbers and
-> e-mails from the URL, headers and body before a request leaves, refuses what
+> registration numbers, card PANs, bank account numbers, phone numbers,
+> e-mails, street addresses and (context-backed) personal names from the URL, headers and body before a request leaves, refuses what
 > it cannot inspect (fail-closed), resists Unicode look-alike evasion
 > (fullwidth digits, en dashes, zero-width spaces), and writes a hash-chained,
 > externally anchorable audit log that contains counts, never content.
-> Detection quality is measured on a labeled 28k-sentence corpus in CI.
+> Detection quality is gated in CI on a self-made 28k-sentence corpus and,
+> more importantly, measured on third-party data (KLUE-NER, NSMC, Faker ko_KR)
+> against Microsoft Presidio and korean-pii, including where OTV loses
+> (person-name recall). See [bench/external/RESULTS.md](bench/external/RESULTS.md)
+> and the self-critique in [docs/critique.md](docs/critique.md).
 
 ## 왜 필요한가
 
@@ -171,14 +175,18 @@ $ cargo run --release -p otv-bench            # 클래스당 2,000건, seed 2026
 
 | kind | TP | FP | FN | precision | recall | F1 |
 |---|---:|---:|---:|---:|---:|---:|
-| RRN | 4902 | 10 | 0 | 0.9980 | 1.0000 | 0.9990 |
-| Card | 4270 | 30 | 0 | 0.9930 | 1.0000 | 0.9965 |
-| Phone | 4543 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
-| Email | 4285 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
+| RRN | 4931 | 6 | 0 | 0.9988 | 1.0000 | 0.9994 |
+| Card | 4258 | 26 | 0 | 0.9939 | 1.0000 | 0.9970 |
+| Phone | 4537 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
+| Email | 4274 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
 | Account | 4000 | 0 | 0 | 1.0000 | 1.0000 | 1.0000 |
-| **micro avg** | 22000 | 40 | 0 | **0.9982** | **1.0000** | **0.9991** |
+| **micro avg** | 22000 | 32 | 0 | **0.9985** | **1.0000** | **0.9993** |
 
-처리량은 단일 스레드 약 47 MiB/s입니다(CI 러너가 아니라 개발 컨테이너에서 측정).
+처리량은 단일 스레드 약 31 MiB/s입니다(개발 컨테이너에서 측정. 이름·주소 탐지를 넣기 전에는 약 46 MiB/s).
+
+> **이 표를 그대로 믿으면 안 됩니다.** 탐지 규칙을 만든 사람이 만든 코퍼스라 재현율 1.0은 "우리가 상상한
+> 형식은 다 잡는다"는 뜻일 뿐입니다. 실제로 외부 데이터에서는 아래처럼 크게 달랐습니다. 이 코퍼스는 이제
+> 회귀 방지(CI 게이트) 용도로만 씁니다.
 
 **우회 표기 재현율 0 → 1.0.** 정규화를 넣기 전 탐지기는 우회 표기 2,000건을 **한 건도** 잡지 못했습니다
 (전체 재현율 0.889). 정규화 후 2,000건을 모두 잡고, 오탐은 늘지 않았습니다.
@@ -198,6 +206,34 @@ $ cargo run --release -p otv-bench            # 클래스당 2,000건, seed 2026
 CI는 이 코퍼스에서 종류별 재현율 0.995, 정밀도 0.98, 우회 표기 재현율 0.995 아래로 떨어지거나 구조적
 음성에서 오탐이 한 건이라도 나오면 실패합니다(`crates/otv-bench/tests/regression.rs`).
 
+### 외부 데이터 검증 (우리가 만들지 않은 데이터)
+
+[`bench/external`](bench/external)은 KLUE-NER(뉴스·위키·영화평, 인명 주석), NSMC(영화평 5만 건),
+Faker `ko_KR`(주민번호·전화·카드·이메일·주소 값)로 OTV를 재고, 같은 데이터에서 Microsoft Presidio와
+korean-pii를 비교합니다. 개발은 train 쪽으로만 하고, 숫자는 코드를 고정한 뒤 처음 만든 블라인드 세트에서
+냈습니다. 자세한 절차와 판정은 [RESULTS.md](bench/external/RESULTS.md)에 있습니다.
+
+| 재현율 (블라인드) | OTV 보완 전 | **OTV 보완 후** | Presidio | korean-pii |
+|---|---:|---:|---:|---:|
+| 주민등록번호 | 1.000 | **1.000** | 1.000 | 1.000 |
+| 전화번호 (유선·070 포함) | **0.247** | **1.000** | 0.999 | 1.000 |
+| 카드번호 | 0.762 | **0.908** | 0.720 | 0.669 |
+| 주소 | **0.000** | **1.000** | 0.574¹ | 0.000 |
+| 인명 (KLUE 주석 4,418개) | **0.000** | **0.324** | **0.603** | 0.000 |
+| 인명 정밀도 | – | **0.945** | 0.848 | – |
+
+¹ spaCy `LOCATION`(지명)을 주소로 본 값, 정밀도 0.285.
+
+- 자체 벤치의 "재현율 1.0"은 외부 데이터에서 무너졌습니다. 유선전화를 음성으로 분류한 것부터 숫자를 좋게
+  만드는 정의였습니다. 지금은 유선·070·050x도 잡습니다.
+- 이름은 정밀도를 택한 문맥 규칙(레이블·호칭·직함·나이 + KLUE train에서 자동 생성한 이름 사전)이라
+  **재현율은 Presidio의 절반**입니다. 데모 문장의 "홍길동"도 아직 못 잡습니다.
+- 실제 사용자 글(NSMC 5만 건)에서 OTV가 잡은 5건은 모두 리뷰에 남긴 실제 메일·주소였고 오탐은
+  0건이었습니다. Presidio는 전화번호 오탐 8건을 냈습니다.
+- Presidio(spaCy)보다 약 1,000배 빠르지만, 이름·주소를 넣으면서 OTV 자체는 약 1/3 느려졌습니다.
+
+남은 약점과 반론은 [docs/critique.md](docs/critique.md)에 모았습니다.
+
 **속성 기반 테스트.** 예제 테스트와 별개로 [proptest](crates/otv-core/tests/robustness.rs)가 숫자,
 구분자, 전각·보이지 않는 문자, 한글, 이모지를 무작위로 섞은 입력에 대해 다음을 확인합니다. 패닉이 나지
 않는다. 모든 위치가 UTF-8 경계에 있다. **한 번 마스킹한 결과를 다시 마스킹해도 바뀌지 않는다**(남은
@@ -209,14 +245,17 @@ CI는 이 코퍼스에서 종류별 재현율 0.995, 정밀도 0.98, 우회 표�
 | | OTV | [Microsoft Presidio](https://presidio.dataprivacystack.org/supported_entities/) |
 |---|---|---|
 | 형태 | 코드 수정 없이 끼우는 HTTP 프록시 | 앱에서 호출하는 분석·익명화 라이브러리/서비스 |
-| 한국 식별자 | 주민·외국인등록번호, 카드, 계좌(문맥), 휴대전화 | `KR_RRN`, `KR_FRN`, `KR_PASSPORT`, `KR_DRIVER_LICENSE`, `KR_BRN` |
+| 한국 식별자 | 주민·외국인등록번호, 카드, 계좌(문맥), 전화(휴대·유선·070), 주소, 이름(문맥) | `KR_RRN`, `KR_FRN`, `KR_PASSPORT`, `KR_DRIVER_LICENSE`, `KR_BRN` |
 | 우회 표기(전각·대시·폭 없는 공백) | 정규화 후 탐지, CI로 재현율 검증 | 별도 보장 없음 |
 | 검사 불가 요청 | 차단(fail-closed) | 호출하는 쪽이 결정 |
 | 감사 | 해시체인 + 외부 앵커 | 없음 |
-| 이름·주소(NER) | 아직 없음 | spaCy 등 NER 기반 지원 |
+| 이름 | 문맥 규칙 + 사전: P 0.945 / R 0.324 | spaCy NER: P 0.848 / R 0.603 |
+| 주소 | 도로명·지번 규칙: P 0.995 / R 1.0 (Faker 주소) | 지명(LOCATION)만 |
 
-Presidio는 한국 식별자 종류가 더 많고 NER로 이름까지 잡습니다. OTV의 몫은 **반출 지점의 강제 통제**와
-**우회 내성·감사 증거**입니다. 같은 코퍼스로 두 도구의 재현율을 비교하는 실험이 로드맵 1순위입니다.
+Presidio는 한국 식별자 종류가 더 많고 이름 재현율이 훨씬 높습니다. OTV의 몫은 **반출 지점의 강제 통제**,
+**우회 내성·감사 증거**, 그리고 정형 식별자·주소의 정확도와 속도입니다. 이름을 제대로 잡으려면 둘을 같이
+쓰는 구성(OTV 뒤에 NER 사이드카)이 현실적인 답일 수 있습니다. 수치는 위
+[외부 데이터 검증](#외부-데이터-검증-우리가-만들지-않은-데이터)에서 나왔습니다.
 
 ## 위협 모델 (MVP 범위)
 
@@ -234,9 +273,9 @@ Presidio는 한국 식별자 종류가 더 많고 NER로 이름까지 잡습니�
 | 볼트 암호문 교체·변조 | GCM 인증 + 토큰 AAD 바인딩 |
 | 볼트 유출 시 토큰↔원문 추측 | 랜덤 토큰, 키드 blind index |
 
-범위 밖(로드맵): 응답 본문 검사, 이름·주소 같은 비정형 PII(NER), 계좌번호(은행별 형식),
-TLS 가로채기 방식 forward proxy, KMS/HSM 연동, 볼트 영속화. 데모에서 보듯 이름 "홍길동"은 아직
-지워지지 않습니다. 취약점 제보는 [SECURITY.md](SECURITY.md)를 보세요.
+범위 밖(로드맵): 응답 본문 검사, 문맥 없는 이름(NER), 한글·띄어쓰기로 풀어 쓴 숫자, 계좌번호 외부 검증,
+TLS 가로채기 방식 forward proxy, KMS/HSM 연동, 볼트 영속화. 이름은 문맥이 있을 때만 잡으며, 데모의
+"고객 홍길동(…)"은 아직 지워지지 않습니다. 취약점 제보는 [SECURITY.md](SECURITY.md)를 보세요.
 
 ## 빠른 시작
 
@@ -293,11 +332,13 @@ Deployment 대신 StatefulSet으로 파드마다 볼륨을 두고, 각 파드의
 - [ ] Merkle 체크포인트 + 포함 증명
 - [ ] Cedar 정책(kind·목적·호출자별 모드, 역토큰화 권한)
 - [ ] KMS/HSM `KeyProvider` 트레이트, 볼트 영속화(PostgreSQL)
-- [ ] 이름·주소 탐지(사전 + 문맥), 응답 스트림(SSE) 검사
+- [x] 이름·주소 탐지(사전 + 문맥), 유선·070 전화
+- [x] 외부 데이터(KLUE·NSMC·Faker)로 Presidio·korean-pii와 비교
+- [ ] 이름 재현율: 선택적 NER 사이드카, 금융 도메인 평가 세트
+- [ ] 응답 스트림(SSE) 검사
 - [x] 탐지 벤치마크(정밀도/재현율) + CI 회귀 기준
 - [ ] 문맥 키워드 점수화로 참조번호 오탐 감소
 - [x] 계좌번호(문맥 키워드), 속성 기반 테스트, 메트릭·헬스체크·컨테이너 스모크 테스트
-- [ ] 같은 코퍼스로 Presidio와 재현율 비교
 - [ ] 여권·운전면허·사업자등록번호 탐지기
 - [ ] 감사로그 그룹 커밋(배치 fsync)
 - [ ] 키 교체 시 재토큰화 배치

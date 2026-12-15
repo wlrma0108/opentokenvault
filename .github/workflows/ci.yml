@@ -28,6 +28,26 @@ jobs:
       - name: Detection benchmark
         run: cargo run --release -q -p otv-bench >> "$GITHUB_STEP_SUMMARY"
 
+  external-eval:
+    # Third-party data (KLUE-NER, NSMC, Faker ko_KR); see bench/external.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release -q -p otv-bench
+      - name: Evaluate on blind set
+        working-directory: bench/external
+        run: |
+          pip install -q faker==40.69.0
+          ./fetch.sh
+          python build_sets.py blind
+          python evaluate.py blind --systems otv --label ci
+          python check_floors.py out/blind/results-ci.json
+
   audit:
     runs-on: ubuntu-latest
     steps:
