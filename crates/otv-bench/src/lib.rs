@@ -398,6 +398,30 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         }
     }
     for _ in 0..per_class {
+        // Account numbers only count next to a banking keyword.
+        const LEADS: [&str; 6] = [
+            "환불 계좌: ",
+            "신한은행 ",
+            "입금 계좌는 ",
+            "이체할 곳 ",
+            "refund to account ",
+            "가상계좌 ",
+        ];
+        let lead = LEADS[rng.gen_range(0..LEADS.len())];
+        let v = neg_account(&mut rng);
+        let (text, at) = wrap(&mut rng, &format!("{lead}{v}"));
+        let at = at + lead.len();
+        out.push(Sample {
+            text,
+            labels: vec![Label {
+                kind: PiiKind::AccountNumber,
+                start: at,
+                end: at + v.len(),
+            }],
+            source: "account",
+        });
+    }
+    for _ in 0..per_class {
         let (kind, v) = gen_evasion(&mut rng);
         let (text, at) = wrap(&mut rng, &v);
         out.push(Sample {
@@ -418,7 +442,7 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         let parts: [(&str, Option<PiiKind>, Gen); 6] = [
             ("주민번호 ", Some(PiiKind::Rrn), gen_rrn),
             (" 카드 ", Some(PiiKind::CardNumber), gen_card),
-            (" 계좌 ", None, neg_account),
+            (" 계좌 ", Some(PiiKind::AccountNumber), neg_account),
             (" 연락처 ", Some(PiiKind::Phone), gen_phone),
             (" 메일 ", Some(PiiKind::Email), gen_email),
             (" 금액 ", None, neg_misc),

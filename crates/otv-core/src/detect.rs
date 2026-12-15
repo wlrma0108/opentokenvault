@@ -42,6 +42,10 @@ pub enum PiiKind {
     Phone,
     /// E-mail address.
     Email,
+    /// Bank account number. Formats differ per bank and overlap with many
+    /// other numbers, so it is only reported next to a context keyword
+    /// (계좌, 입금, 이체, a bank name, "account", ...).
+    AccountNumber,
 }
 
 impl PiiKind {
@@ -52,15 +56,20 @@ impl PiiKind {
             PiiKind::CardNumber => "CARD",
             PiiKind::Phone => "PHONE",
             PiiKind::Email => "EMAIL",
+            PiiKind::AccountNumber => "ACCOUNT",
         }
     }
 
     /// All kinds in detection-priority order.
-    pub const ALL: [PiiKind; 4] = [
+    ///
+    /// E-mail goes first: an address token such as `01012345678@x.kr` is
+    /// masked whole, instead of masking the digits and leaving `@x.kr`.
+    pub const ALL: [PiiKind; 5] = [
+        PiiKind::Email,
         PiiKind::Rrn,
         PiiKind::CardNumber,
         PiiKind::Phone,
-        PiiKind::Email,
+        PiiKind::AccountNumber,
     ];
 }
 
@@ -82,7 +91,12 @@ pub struct Detector {
     card: Regex,
     phone: Regex,
     email: Regex,
+    account: Regex,
+    account_context: Regex,
 }
+
+/// Characters before an account-number candidate searched for a keyword.
+const ACCOUNT_CONTEXT_CHARS: usize = 24;
 
 impl Default for Detector {
     fn default() -> Self {
@@ -103,13 +117,23 @@ impl Detector {
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
             .expect("valid regex"),
+            // 10-14 digits, either dashed in 2-4 groups (110-123-456789,
+            // 123-45-678901, 3333-01-1234567) or as one run
+            // chains of dash-separated digit groups; ranges are tried in scan_accounts
+            account: Regex::new(r"[0-9]+(?:-[0-9]+)*").expect("valid regex"),
+            account_context: Regex::new(
+                // Latin keywords must stand alone: "bank" inside "x@bank.co.kr", our own
+                // "[REDACTED:ACCOUNT]" marker or a "tok_account_…" token is not context.
+                r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
+            )
+            .expect("valid regex"),
         }
     }
 
     /// Scan `text` and return non-overlapping findings sorted by position.
     ///
     /// When two candidates overlap, the higher-priority kind wins
-    /// (RRN > card > phone > e-mail).
+    /// (e-mail > RRN > card > phone > account).
     pub fn scan(&self, original: &str) -> Vec<Finding> {
         let norm = Normalized::new(original);
         let text: &str = &norm.text;
@@ -119,20 +143,34 @@ impl Detector {
                 self.scan_cards(text, &mut accepted);
                 continue;
             }
+            if kind == PiiKind::AccountNumber {
+                self.scan_accounts(text, &mut accepted);
+                continue;
+            }
             let re = match kind {
                 PiiKind::Rrn => &self.rrn,
                 PiiKind::CardNumber => unreachable!("handled by scan_cards"),
                 PiiKind::Phone => &self.phone,
                 PiiKind::Email => &self.email,
+                PiiKind::AccountNumber => unreachable!("handled by scan_accounts"),
             };
-            for m in re.find_iter(text) {
+            // A rejected match restarts one character later (not after the
+            // match), so a greedy false candidate cannot swallow the start of
+            // a real identifier that overlaps it.
+            let mut pos = 0;
+            while let Some(m) = re.find_at(text, pos) {
                 let (start, end) = (m.start(), m.end());
-                if kind != PiiKind::Email && !digit_boundaries(text, start, end) {
-                    continue;
-                }
-                let ok = kind != PiiKind::Rrn || rrn_structure_ok(m.as_str());
-                if ok && !accepted.iter().any(|f| f.start < end && start < f.end) {
+                let ok = (kind == PiiKind::Email || digit_boundaries(text, start, end))
+                    && (kind != PiiKind::Rrn || rrn_structure_ok(m.as_str()))
+                    && !accepted.iter().any(|f| f.start < end && start < f.end);
+                if ok {
                     accepted.push(Finding { kind, start, end });
+                    pos = end;
+                } else {
+                    pos = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                }
+                if pos >= text.len() {
+                    break;
                 }
             }
         }
@@ -210,6 +248,64 @@ impl<'a> Normalized<'a> {
 }
 
 impl Detector {
+    /// A banking keyword must appear within [`ACCOUNT_CONTEXT_CHARS`]
+    /// characters before the candidate, with no other number (or masking
+    /// marker) in between, so the keyword belongs to *this* number. The cut
+    /// also keeps masking idempotent: a marker never lends context.
+    fn has_account_context(&self, text: &str, start: usize) -> bool {
+        let before = &text[..start];
+        let from = before
+            .char_indices()
+            .rev()
+            .nth(ACCOUNT_CONTEXT_CHARS - 1)
+            .map_or(0, |(i, _)| i);
+        let window = &before[from..];
+        let window = match window.rfind(|c: char| c.is_ascii_digit() || c == ']') {
+            Some(i) => &window[i + 1..],
+            None => window,
+        };
+        self.account_context.is_match(window)
+    }
+
+    /// Account numbers: within a chain of dash-separated digit groups, take
+    /// the longest run of 1–4 whole groups with 10–14 digits that does not
+    /// overlap an earlier finding and has banking context right before it.
+    /// Whole groups only, so a digit is never split from its neighbours.
+    fn scan_accounts(&self, text: &str, accepted: &mut Vec<Finding>) {
+        for chain in self.account.find_iter(text) {
+            let groups = digit_groups(chain.start(), chain.as_str());
+            let mut i = 0;
+            while i < groups.len() {
+                let mut best = None;
+                let mut n = 0;
+                for (j, g) in groups.iter().enumerate().skip(i).take(4) {
+                    n += g.1 - g.0;
+                    if n > 14 {
+                        break;
+                    }
+                    let (start, end) = (groups[i].0, g.1);
+                    if accepted.iter().any(|f| f.start < end && start < f.end) {
+                        break;
+                    }
+                    if n >= 10 {
+                        best = Some((j, start, end));
+                    }
+                }
+                match best {
+                    Some((j, start, end)) if self.has_account_context(text, start) => {
+                        accepted.push(Finding {
+                            kind: PiiKind::AccountNumber,
+                            start,
+                            end,
+                        });
+                        i = j + 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+
     /// Card numbers are found by splitting a chain of digit groups
     /// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
     /// digits. Working on whole groups avoids two problems of a plain greedy
@@ -217,22 +313,7 @@ impl Detector {
     /// reporting a window inside a longer reference number.
     fn scan_cards(&self, text: &str, accepted: &mut Vec<Finding>) {
         for chain in self.card.find_iter(text) {
-            let base = chain.start();
-            let mut groups: Vec<(usize, usize)> = Vec::new();
-            let mut cur: Option<usize> = None;
-            for (i, b) in chain.as_str().bytes().enumerate() {
-                match (b.is_ascii_digit(), cur) {
-                    (true, None) => cur = Some(i),
-                    (false, Some(st)) => {
-                        groups.push((base + st, base + i));
-                        cur = None;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(st) = cur {
-                groups.push((base + st, chain.end()));
-            }
+            let groups = digit_groups(chain.start(), chain.as_str());
             let mut i = 0;
             while i < groups.len() {
                 i = match first_card_from(text, &groups, i, accepted) {
@@ -280,10 +361,37 @@ fn first_card_from(
     None
 }
 
+/// Byte ranges (offset by `base`) of the digit runs in `chain`.
+fn digit_groups(base: usize, chain: &str) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut cur: Option<usize> = None;
+    for (i, b) in chain.bytes().enumerate() {
+        match (b.is_ascii_digit(), cur) {
+            (true, None) => cur = Some(i),
+            (false, Some(st)) => {
+                groups.push((base + st, base + i));
+                cur = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = cur {
+        groups.push((base + st, base + chain.len()));
+    }
+    groups
+}
+
 fn digit_boundaries(text: &str, start: usize, end: usize) -> bool {
+    // Only a digit touching a digit glues two numbers together; a match that
+    // starts with "+" (as in "+82") is delimited by the "+" itself.
+    let m = &text[start..end];
     let before = text[..start].chars().next_back();
     let after = text[end..].chars().next();
-    !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    let glued_before =
+        m.starts_with(|c: char| c.is_ascii_digit()) && before.is_some_and(|c| c.is_ascii_digit());
+    let glued_after =
+        m.ends_with(|c: char| c.is_ascii_digit()) && after.is_some_and(|c| c.is_ascii_digit());
+    !glued_before && !glued_after
 }
 
 fn digits(s: &str) -> Vec<u8> {
@@ -484,6 +592,32 @@ mod tests {
             kinds("ｈｏｎｇ＠ｂａｎｋ．ｃｏ．ｋｒ"),
             vec![PiiKind::Email]
         );
+    }
+
+    #[test]
+    fn account_numbers_need_context() {
+        assert_eq!(
+            kinds("환불 계좌: 110-123-456789"),
+            vec![PiiKind::AccountNumber]
+        );
+        assert_eq!(
+            kinds("국민은행 123456-01-234567 로 입금"),
+            vec![PiiKind::AccountNumber]
+        );
+        assert_eq!(
+            kinds("refund to account 3333012345678"),
+            vec![PiiKind::AccountNumber]
+        );
+        // same digits without any banking keyword nearby: not reported
+        assert!(kinds("주문번호 110-123-456789").is_empty());
+        // keyword too far away (more than 24 chars before)
+        assert!(
+            kinds("계좌 관련 문의는 고객센터로 부탁드리며 참고번호는 110-123-456789").is_empty()
+        );
+        // a phone number next to a keyword stays a phone number
+        assert_eq!(kinds("입금 확인 연락 010-1234-5678"), vec![PiiKind::Phone]);
+        // "bank" inside an e-mail domain is not banking context
+        assert_eq!(kinds("kim@bank.co.kr 20261214150203"), vec![PiiKind::Email]);
     }
 
     #[test]

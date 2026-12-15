@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 626c8c025037d24e66abf824bfd89756580c93dc885cd8d0f01d855fbcf8af89 # shrinks to text = "계좌9001010900101–+82+82+82+82900101010"
+cc 4ddfce71431aaa38536ac576a1717eb2fc730c0d2007c1b46aa97c013ce0a7f0 # shrinks to text = "계좌123456700０-041110주민411100\u{a0}900101900101"
+cc cf727e4390e9434e5f4c01920c64cfbee4b49d64a38f4a7049e5d7c731287a2d # shrinks to text = "－0101234567-@x.kr"
+cc f8826b429f3bda9f1283b303d1c8806247cc59fd5666ef162445f5590fcb158e # shrinks to text = "계좌900101900101+820104111010"
+cc af8a0e3cb1ab8a27b9ce79ec298df2c94efc8f455f2eace9f9c192682e14fb1c # shrinks to text = "계좌900101–900101-01012345670"
+cc fbfbd27a46b585d096d555447b3d7a318e470e25bbadeaa25fcbcb72ff56583f # shrinks to text = "010900101０-9001011234567-"
