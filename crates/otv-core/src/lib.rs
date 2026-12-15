@@ -3,8 +3,9 @@
 //! Core building blocks of **OpenTokenVault (OTV)**:
 //!
 //! * [`detect`] – detectors for Korean personal / financial identifiers
-//!   (주민등록번호·외국인등록번호, card PAN, mobile phone, e-mail) with
-//!   structural validation (date check, Luhn) to keep false positives low.
+//!   (주민등록번호·외국인등록번호, card PAN, phone, e-mail, bank account,
+//!   street address, personal name) with structural validation (date check,
+//!   Luhn, IIN) or required context to keep false positives low.
 //! * [`mask`] – policy-driven masking of plain text and JSON documents
 //!   (irreversible redaction by default; partial masking; vault tokenization).
 //! * [`vault`] – reversible tokenization backed by AES-256-GCM envelope
@@ -18,6 +19,8 @@
 pub mod audit;
 pub mod detect;
 pub mod mask;
+pub mod names;
+mod names_data;
 pub mod vault;
 
 pub use audit::{verify_with_anchor, AuditError, AuditLog, VerifyReport};

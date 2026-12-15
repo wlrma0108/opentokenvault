@@ -190,6 +190,7 @@ impl Masker {
 fn normalize(kind: PiiKind, raw: &str) -> String {
     match kind {
         PiiKind::Email => raw.to_ascii_lowercase(),
+        PiiKind::Name | PiiKind::Address => raw.split_whitespace().collect::<Vec<_>>().join(" "),
         _ => raw.chars().filter(char::is_ascii_digit).collect(),
     }
 }
@@ -222,6 +223,21 @@ fn partial(kind: PiiKind, raw: &str) -> String {
             }
             None => "[REDACTED:EMAIL]".into(),
         },
+        // 홍** : surname only
+        PiiKind::Name => {
+            let mut it = raw.chars();
+            let first: String = it.next().into_iter().collect();
+            format!("{first}{}", "*".repeat(it.count()))
+        }
+        // 서울특별시 강남구 *** : keep the first two words (시도, 시군구)
+        PiiKind::Address => {
+            let kept: Vec<&str> = raw
+                .split_whitespace()
+                .take(2)
+                .take_while(|w| w.ends_with(['시', '도', '군', '구']) || w.chars().count() == 2)
+                .collect();
+            format!("{} ***", kept.join(" "))
+        }
     }
 }
 
