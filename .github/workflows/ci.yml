@@ -44,9 +44,9 @@ jobs:
         run: |
           pip install -q faker==40.69.0
           ./fetch.sh
-          python build_sets.py blind
-          python evaluate.py blind --systems otv --label ci
-          python check_floors.py out/blind/results-ci.json
+          python build_sets.py blind2
+          python evaluate.py blind2 --systems otv --label ci
+          python check_floors.py out/blind2/results-ci.json
 
   audit:
     runs-on: ubuntu-latest
