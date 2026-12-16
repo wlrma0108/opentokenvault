@@ -9,7 +9,11 @@ numbers reported for the other:
 
 The "before" run on `test` was inspected (card and RRN misses), so its
 Faker values are no longer unseen; `blind` uses a seed nobody looked at.
-KLUE dev / NSMC test text was never used for tuning.
+KLUE dev / NSMC test text was never used for tuning. After round 1 the
+blind miss/false-positive examples were read for the write-up, so round 2
+reports structured identifiers on a fresh seed (`blind2`); the KLUE dev
+names are the same sentences (no other Korean name-annotated set is
+reachable here), and no rule or table was derived from them.
 
 Sets written to out/<phase>/:
 
@@ -40,6 +44,8 @@ PHASES = {
     "test": ("klue_ner_dev.tsv", "nsmc_test.txt", 2),
     # fresh Faker seed, generated only after development was frozen
     "blind": ("klue_ner_dev.tsv", "nsmc_test.txt", 3),
+    # second round (name recall + speed work): seed 3 was inspected after round 1
+    "blind2": ("klue_ner_dev.tsv", "nsmc_test.txt", 4),
 }
 
 INJECT_KINDS = ["rrn", "phone", "card", "email", "address"]

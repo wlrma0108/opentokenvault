@@ -100,11 +100,9 @@ pub struct Finding {
 /// Compiled set of detectors. Cheap to share (`&Detector` is `Sync`).
 #[derive(Debug, Clone)]
 pub struct Detector {
-    rrn: Regex,
     card: Regex,
     phone: Regex,
     email: Regex,
-    account: Regex,
     account_context: Regex,
     address: Regex,
     names: crate::names::NameDetector,
@@ -125,7 +123,6 @@ impl Detector {
     /// Compile the built-in detectors.
     pub fn new() -> Self {
         Self {
-            rrn: Regex::new(r"[0-9]{6}[- ]?[0-9]{7}").expect("valid regex"),
             card: Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("valid regex"),
             // mobile 010-1234-5678 / 01012345678 / +82-10-1234-5678, landline
             // 02-123-4567 / (031) 123-4567 / +82-2-..., internet phone 070-,
@@ -139,10 +136,6 @@ impl Detector {
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
             .expect("valid regex"),
-            // 10-14 digits, either dashed in 2-4 groups (110-123-456789,
-            // 123-45-678901, 3333-01-1234567) or as one run
-            // chains of dash-separated digit groups; ranges are tried in scan_accounts
-            account: Regex::new(r"[0-9]+(?:-[0-9]+)*").expect("valid regex"),
             account_context: Regex::new(
                 // Latin keywords must stand alone: "bank" inside "x@bank.co.kr", our own
                 // "[REDACTED:ACCOUNT]" marker or a "tok_account_…" token is not context.
@@ -163,13 +156,42 @@ impl Detector {
         let norm = Normalized::new(original);
         let text: &str = &norm.text;
         let mut accepted: Vec<Finding> = Vec::new();
+        // Cheap prefilters: every detector but e-mail and name needs a digit,
+        // e-mail needs '@', names need Hangul. Most text has none of these.
+        let bytes = text.as_bytes();
+        let has_digit = bytes.iter().any(u8::is_ascii_digit);
+        let has_at = bytes.contains(&b'@');
+        // Hangul syllables U+AC00..U+D7A3 start with UTF-8 lead byte EA..ED
+        let has_hangul = bytes.iter().any(|b| (0xEA..=0xED).contains(b));
+        // Digit-group chains (`1234 5678-9012`), found once and shared by the
+        // RRN, card and account scanners.
+        let chains: Vec<Vec<(usize, usize)>> = if has_digit {
+            self.card
+                .find_iter(text)
+                .map(|c| digit_groups(c.start(), c.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for kind in PiiKind::ALL {
+            let possible = match kind {
+                PiiKind::Email => has_at,
+                PiiKind::Name => has_hangul,
+                _ => has_digit,
+            };
+            if !possible {
+                continue;
+            }
+            if kind == PiiKind::Rrn {
+                self.scan_rrns(text, &chains, &mut accepted);
+                continue;
+            }
             if kind == PiiKind::CardNumber {
-                self.scan_cards(text, &mut accepted);
+                scan_cards(text, &chains, &mut accepted);
                 continue;
             }
             if kind == PiiKind::AccountNumber {
-                self.scan_accounts(text, &mut accepted);
+                self.scan_accounts(text, &chains, &mut accepted);
                 continue;
             }
             if kind == PiiKind::Name {
@@ -181,7 +203,7 @@ impl Detector {
                 continue;
             }
             let re = match kind {
-                PiiKind::Rrn => &self.rrn,
+                PiiKind::Rrn => unreachable!("handled by scan_rrns"),
                 PiiKind::CardNumber => unreachable!("handled by scan_cards"),
                 PiiKind::Phone => &self.phone,
                 PiiKind::Email => &self.email,
@@ -197,7 +219,6 @@ impl Detector {
                 let (start, end) = (m.start(), m.end());
                 let ok = (kind == PiiKind::Email || digit_boundaries(text, start, end))
                     && (kind != PiiKind::Address || address_edges_ok(text, start, end))
-                    && (kind != PiiKind::Rrn || rrn_plausible(m.as_str(), self.this_year))
                     && (kind != PiiKind::Phone
                         || phone_shape_ok(m.as_str()) && !chained(text, start, end))
                     && !accepted.iter().any(|f| f.start < end && start < f.end);
@@ -309,9 +330,18 @@ impl Detector {
     /// the longest run of 1–4 whole groups with 10–14 digits that does not
     /// overlap an earlier finding and has banking context right before it.
     /// Whole groups only, so a digit is never split from its neighbours.
-    fn scan_accounts(&self, text: &str, accepted: &mut Vec<Finding>) {
-        for chain in self.account.find_iter(text) {
-            let groups = digit_groups(chain.start(), chain.as_str());
+    fn scan_accounts(
+        &self,
+        text: &str,
+        chains: &[Vec<(usize, usize)>],
+        accepted: &mut Vec<Finding>,
+    ) {
+        // account numbers are dash-separated only: split chains at spaces
+        let bytes = text.as_bytes();
+        let runs = chains
+            .iter()
+            .flat_map(|c| c.split_inclusive(|g| bytes.get(g.1) == Some(&b' ')));
+        for groups in runs {
             let mut i = 0;
             while i < groups.len() {
                 let mut best = None;
@@ -344,24 +374,55 @@ impl Detector {
         }
     }
 
-    /// Card numbers are found by splitting a chain of digit groups
-    /// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
-    /// digits. Working on whole groups avoids two problems of a plain greedy
-    /// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
-    /// reporting a window inside a longer reference number.
-    fn scan_cards(&self, text: &str, accepted: &mut Vec<Finding>) {
-        for chain in self.card.find_iter(text) {
-            let groups = digit_groups(chain.start(), chain.as_str());
+    /// RRNs are one 13-digit group or a 6-digit group followed by a
+    /// 7-digit group after one `-` or space (`900101-1234567`), taken from
+    /// the shared digit chains: the same as matching `[0-9]{6}[- ]?[0-9]{7}`
+    /// with digit boundaries, without another pass over the text.
+    fn scan_rrns(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+        for groups in chains {
             let mut i = 0;
             while i < groups.len() {
-                i = match first_card_from(text, &groups, i, accepted) {
-                    Some((j, f)) => {
-                        accepted.push(f);
-                        j + 1
-                    }
-                    None => i + 1,
+                let g = groups[i];
+                let cand = match (g.1 - g.0, groups.get(i + 1)) {
+                    (13, _) => Some((g.0, g.1, i)),
+                    (6, Some(h)) if h.1 - h.0 == 7 && h.0 == g.1 + 1 => Some((g.0, h.1, i + 1)),
+                    _ => None,
                 };
+                match cand {
+                    Some((start, end, j))
+                        if rrn_plausible(&text[start..end], self.this_year)
+                            && !accepted.iter().any(|f| f.start < end && start < f.end) =>
+                    {
+                        accepted.push(Finding {
+                            kind: PiiKind::Rrn,
+                            start,
+                            end,
+                        });
+                        i = j + 1;
+                    }
+                    _ => i += 1,
+                }
             }
+        }
+    }
+}
+
+/// Card numbers are found by splitting a chain of digit groups
+/// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
+/// digits. Working on whole groups avoids two problems of a plain greedy
+/// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
+/// reporting a window inside a longer reference number.
+fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+    for groups in chains {
+        let mut i = 0;
+        while i < groups.len() {
+            i = match first_card_from(text, groups, i, accepted) {
+                Some((j, f)) => {
+                    accepted.push(f);
+                    j + 1
+                }
+                None => i + 1,
+            };
         }
     }
 }
@@ -505,11 +566,31 @@ fn digit_boundaries(text: &str, start: usize, end: usize) -> bool {
     !glued_before && !glued_after
 }
 
-fn digits(s: &str) -> Vec<u8> {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| b - b'0')
-        .collect()
+/// Up to 32 digit values of `s`, on the stack (the validators only accept
+/// 12–19 digits, so a longer run is simply "too long", never truncated into
+/// a valid length: 33+ digits keep `len() == 32`, which no check accepts).
+struct Digits {
+    buf: [u8; 32],
+    n: usize,
+}
+
+impl std::ops::Deref for Digits {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+fn digits(s: &str) -> Digits {
+    let mut d = Digits { buf: [0; 32], n: 0 };
+    for b in s.bytes().filter(u8::is_ascii_digit) {
+        if d.n == d.buf.len() {
+            break;
+        }
+        d.buf[d.n] = b - b'0';
+        d.n += 1;
+    }
+    d
 }
 
 /// Structural RRN validation: real birth date and a valid 7th (sex/century) digit.
@@ -581,9 +662,15 @@ pub fn luhn_ok(d: &[u8]) -> bool {
 /// `YYMMDD-NNNNNNN` (RRN shape) or `NNN-NNN-NNNNNN` (bank account) are
 /// rejected even if the digits happen to pass Luhn.
 fn card_layout_ok(groups: &[(usize, usize)]) -> bool {
-    let sizes: Vec<usize> = groups.iter().map(|g| g.1 - g.0).collect();
+    if groups.len() > 5 {
+        return false;
+    }
+    let mut buf = [0usize; 5];
+    for (b, g) in buf.iter_mut().zip(groups) {
+        *b = g.1 - g.0;
+    }
     matches!(
-        sizes.as_slice(),
+        &buf[..groups.len()],
         [_] | [4, 4, 4, 4]
             | [4, 4, 4, 4, 3]
             | [4, 6, 5]
