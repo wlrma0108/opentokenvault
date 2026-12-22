@@ -146,12 +146,20 @@ OTV는 다음을 모두 검사합니다.
 | 본문(JSON) | 문자열 값, **객체 키**, **숫자 값**(`4111111111111111`을 숫자로 보낸 경우)까지 재귀로. 마스킹된 키가 겹치면 `#2`를 붙여 보존 |
 | 본문(form) | `application/x-www-form-urlencoded`는 디코딩 후 이름·값 마스킹(`hong%40bank.kr`도 탐지) |
 | 본문(기타 텍스트) | 텍스트 전체 |
+| base64 첨부와 `data:` URL | 쿼리와 본문 어디에 있든 디코딩해서 검사. 텍스트면 마스킹 후 다시 인코딩하고, 이미지·PDF처럼 텍스트가 아니면 차단 |
+
+LLM API는 첨부 파일을 JSON 안의 base64 문자열로 받습니다. 이 문자열을 그대로 두면 안에 든 주민번호가 검사
+없이 나갑니다. 필드 이름으로 첨부임을 알 수 있는 값뿐 아니라 문장 속 base64도 디코딩합니다. 이미지 입력이
+꼭 필요하면 `--allow-binary-attachments`로 열 수 있고, 검사하지 못한 건수는 감사로그의
+`encoded.uninspected`에 남습니다. 모델이 발급해 되돌려 받는 `signature`, `encrypted_content` 같은 값은
+바꾸면 요청이 깨지므로 통과시키고 같은 항목에 셉니다. 16진수 인코딩과 이미지 속 글자는 검사하지 않습니다.
 
 **Fail-closed 프록시.** 검사할 수 없는 것은 내보내지 않습니다.
 
 | 상황 | 응답 |
 |---|---|
 | UTF-8이 아닌 본문(바이너리, 압축) | `415` + 차단 기록 |
+| 텍스트로 디코딩되지 않는 base64 첨부(이미지, PDF, EUC-KR 문서) | `415` + 차단 기록. `--allow-binary-attachments`로 해제 가능 |
 | 보이는 ASCII가 아닌 헤더 값 | `400` + 차단 기록 |
 | JSON이라 했는데 파싱 불가(깨진 JSON, 중첩 깊이 초과) | `400` + 차단 기록. `\u0039…` 이스케이프 속 번호를 텍스트 매칭이 못 보기 때문 |
 | 본문 크기 초과 | `413` |
@@ -270,6 +278,7 @@ Presidio는 한국 식별자 종류가 더 많고, 외국 인명까지 포함한
 | 깊은 중첩 JSON + `\u` 이스케이프로 파서 우회 | 파싱 불가 JSON 차단 |
 | 경로·쿼리·헤더에 식별자를 실어 우회 | URL·헤더 디코딩 후 마스킹 |
 | 바이너리/압축 본문, 이상한 헤더 바이트로 우회 | 검사 불가 요청 차단 |
+| JSON 속 base64 첨부에 식별자를 실어 보냄 | 디코딩 후 마스킹, 디코딩할 수 없으면 차단 |
 | 업스트림 리다이렉트로 다른 호스트에 전달 | 리다이렉트 미추적 |
 | 사고 후 로그 조작 | 해시체인 검증, 깨진 체인에 append 거부 |
 | 두 프로세스가 같은 로그에 기록해 체인이 갈라짐 | 배타적 파일 잠금, 쓰기 실패 후 추가 기록 거부, 권한 0600 |
@@ -298,7 +307,8 @@ cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy exam
 ```
 
 환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_POLICY`,
-`OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`, `OTV_LOG_FORMAT=json`, `OTV_ALLOW_EPHEMERAL_VAULT`.
+`OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`, `OTV_LOG_FORMAT=json`, `OTV_ALLOW_EPHEMERAL_VAULT`,
+`OTV_ALLOW_BINARY_ATTACHMENTS`.
 
 ## 운영과 배포
 

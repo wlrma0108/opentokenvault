@@ -157,16 +157,8 @@ impl Masker {
                 let old = std::mem::take(map);
                 for (k, mut v) in old {
                     self.mask_json(&mut v, stats);
-                    let mut key = self.mask_text(&k, stats);
-                    if map.contains_key(&key) {
-                        let base = key.clone();
-                        let mut i = 2;
-                        while map.contains_key(&key) {
-                            key = format!("{base}#{i}");
-                            i += 1;
-                        }
-                    }
-                    map.insert(key, v);
+                    let key = self.mask_text(&k, stats);
+                    insert_unique(map, key, v);
                 }
             }
             Value::Null | Value::Bool(_) => {}
@@ -183,6 +175,17 @@ impl Masker {
             }
         }
     }
+}
+
+/// Insert under `key`, or `key#2`, `key#3` … if masking made it collide.
+pub(crate) fn insert_unique(map: &mut serde_json::Map<String, Value>, key: String, v: Value) {
+    let mut unique = key.clone();
+    let mut i = 2;
+    while map.contains_key(&unique) {
+        unique = format!("{key}#{i}");
+        i += 1;
+    }
+    map.insert(unique, v);
 }
 
 /// Canonical form used for tokenization so `4111-1111-…` and `4111 1111 …`

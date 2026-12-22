@@ -969,8 +969,10 @@ name = "otv-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "base64 0.22.1",
  "hex",
  "hmac",
+ "percent-encoding",
  "proptest",
  "rand 0.8.8",
  "regex",
@@ -988,6 +990,7 @@ name = "otv-proxy"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "form_urlencoded",
  "hex",

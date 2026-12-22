@@ -8,10 +8,13 @@
 //! What is inspected: the URL path (percent-decoded per segment), every query
 //! parameter value, header values (except credentials such as
 //! `Authorization`), and the body (JSON string values recursively, or plain
-//! text).
+//! text), including base64 attachments and `data:` URLs inside the query and
+//! body.
 //!
 //! Security posture (fail closed):
 //! * bodies that are not UTF-8 text are rejected (`415`) – they cannot be inspected;
+//! * attachments that do not decode to text (images, PDFs) are rejected (`415`)
+//!   unless `allow_binary` is set;
 //! * header values that are not visible ASCII are rejected (`400`);
 //! * upstream redirects are never followed, so data cannot be bounced to
 //!   another host;
@@ -30,7 +33,7 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use otv_core::{AuditLog, MaskStats, Masker};
+use otv_core::{AuditLog, Inspection, MaskStats, Masker, Uninspectable};
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -47,6 +50,8 @@ pub struct AppState {
     pub audit: Arc<AuditLog>,
     /// Maximum request body size in bytes.
     pub max_body: usize,
+    /// Forward binary attachments (images, PDFs) without inspecting them.
+    pub allow_binary: bool,
     /// Counters exposed at `/_otv/metrics`.
     pub metrics: Arc<metrics::Metrics>,
 }
@@ -144,18 +149,23 @@ pub fn mask_path(masker: &Masker, path: &str, stats: &mut MaskStats) -> String {
 }
 
 /// Mask query parameter names and values (`application/x-www-form-urlencoded`
-/// decoding). Also used for form-encoded request bodies. Returns the original string when nothing was found.
-pub fn mask_query(masker: &Masker, query: &str, stats: &mut MaskStats) -> String {
-    let before: usize = stats.values().sum();
-    let pairs: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (masker.mask_text(&k, stats), masker.mask_text(&v, stats)))
-        .collect();
-    if stats.values().sum::<usize>() == before {
-        return query.to_owned();
+/// decoding). Also used for form-encoded request bodies. Returns the original
+/// string when nothing was found, and fails if a value cannot be inspected.
+pub fn mask_query(
+    masker: &Masker,
+    query: &str,
+    ins: &mut Inspection,
+) -> Result<String, Uninspectable> {
+    let before = total(&ins.stats);
+    let pairs = form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| Ok((masker.inspect_text(&k, ins)?, masker.inspect_text(&v, ins)?)))
+        .collect::<Result<Vec<(String, String)>, Uninspectable>>()?;
+    if total(&ins.stats) == before {
+        return Ok(query.to_owned());
     }
-    form_urlencoded::Serializer::new(String::new())
+    Ok(form_urlencoded::Serializer::new(String::new())
         .extend_pairs(pairs)
-        .finish()
+        .finish())
 }
 
 /// Mask header values in place. Errors if a non-credential header value is
@@ -196,10 +206,27 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let request_id = hex::encode(rid);
 
     let (parts, body) = req.into_parts();
-    let mut url_stats = MaskStats::new();
-    let path_only = mask_path(&st.masker, parts.uri.path(), &mut url_stats);
+    let inspection = || Inspection::new(st.allow_binary);
+    let mut url_ins = inspection();
+    let path_only = mask_path(&st.masker, parts.uri.path(), &mut url_ins.stats);
+    let refuse_attachment = || {
+        let _ = st.audit.append(
+            "egress_blocked",
+            &request_id,
+            json!({"method": parts.method.as_str(), "path": path_only, "reason": "uninspectable_attachment"}),
+        );
+        st.metrics.blocked("uninspectable_attachment");
+        error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            &request_id,
+            "encoded attachment cannot be inspected",
+        )
+    };
     let path_q = match parts.uri.query() {
-        Some(q) => format!("{path_only}?{}", mask_query(&st.masker, q, &mut url_stats)),
+        Some(q) => match mask_query(&st.masker, q, &mut url_ins) {
+            Ok(q) => format!("{path_only}?{q}"),
+            Err(Uninspectable) => return refuse_attachment(),
+        },
         None => path_only.clone(),
     };
 
@@ -237,9 +264,9 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
     };
 
-    let mut stats = MaskStats::new();
-    let (out_body, body_kind) = if bytes.is_empty() {
-        (Vec::new(), "empty")
+    let mut ins = inspection();
+    let (masked_body, body_kind) = if bytes.is_empty() {
+        (Ok(Vec::new()), "empty")
     } else {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             let _ = st.audit.append(
@@ -265,15 +292,17 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                 && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
         if ctype.starts_with("application/x-www-form-urlencoded") {
             (
-                mask_query(&st.masker, text, &mut stats).into_bytes(),
+                mask_query(&st.masker, text, &mut ins).map(String::into_bytes),
                 "form",
             )
         } else {
             match serde_json::from_str::<Value>(text) {
-                Ok(mut v) => {
-                    st.masker.mask_json(&mut v, &mut stats);
-                    (serde_json::to_vec(&v).expect("serializable"), "json")
-                }
+                Ok(mut v) => (
+                    st.masker
+                        .inspect_json(&mut v, &mut ins)
+                        .map(|()| serde_json::to_vec(&v).expect("serializable")),
+                    "json",
+                ),
                 // A JSON body we cannot parse (malformed, or nested past the
                 // parser's depth limit) may hide identifiers in `\uXXXX`
                 // escapes that text matching cannot see: refuse it.
@@ -290,9 +319,18 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                         "JSON body could not be parsed for inspection",
                     );
                 }
-                Err(_) => (st.masker.mask_text(text, &mut stats).into_bytes(), "text"),
+                Err(_) => (
+                    st.masker
+                        .inspect_text(text, &mut ins)
+                        .map(String::into_bytes),
+                    "text",
+                ),
             }
         }
+    };
+
+    let Ok(out_body) = masked_body else {
+        return refuse_attachment();
     };
 
     // Audit first; if it fails, nothing leaves (fail closed).
@@ -302,7 +340,8 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "body_kind": body_kind,
         "bytes_in": bytes.len(),
         "bytes_out": out_body.len(),
-        "masked": {"body": stats, "url": url_stats, "headers": header_stats},
+        "masked": {"body": ins.stats, "url": url_ins.stats, "headers": header_stats},
+        "encoded": {"decoded": ins.decoded + url_ins.decoded, "uninspected": ins.opaque + url_ins.opaque},
         "policy": st.masker.policy(),
     });
     if let Err(e) = st.audit.append("egress", &request_id, detail) {
@@ -314,7 +353,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             "audit unavailable",
         );
     }
-    let total = total(&stats) + total(&url_stats) + total(&header_stats);
+    let total = total(&ins.stats) + total(&url_ins.stats) + total(&header_stats);
     tracing::info!(%request_id, method = %parts.method, path = %path_only, masked = total, "egress");
 
     let url = format!("{}{}", st.upstream, path_q);
@@ -340,8 +379,10 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
     };
 
-    st.metrics
-        .forwarded(&[&stats, &url_stats, &header_stats], started.elapsed());
+    st.metrics.forwarded(
+        &[&ins.stats, &url_ins.stats, &header_stats],
+        started.elapsed(),
+    );
     let status = resp.status();
     let mut rh = resp.headers().clone();
     strip_hop_by_hop(&mut rh);

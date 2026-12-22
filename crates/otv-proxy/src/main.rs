@@ -90,6 +90,10 @@ enum Cmd {
         /// process and differ between replicas, so this is for demos only.
         #[arg(long, env = "OTV_ALLOW_EPHEMERAL_VAULT")]
         allow_ephemeral_vault: bool,
+        /// Forward images, PDFs and other binary attachments although their
+        /// content cannot be inspected. Each one is counted in the audit log.
+        #[arg(long, env = "OTV_ALLOW_BINARY_ATTACHMENTS")]
+        allow_binary_attachments: bool,
     },
     /// Exit 0 if the proxy at URL answers its health check (for container
     /// HEALTHCHECK in images without curl).
@@ -238,6 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_body,
             timeout_secs,
             allow_ephemeral_vault,
+            allow_binary_attachments,
         } => {
             let upstream = check_upstream(&upstream)?;
             let policy = policy.load()?;
@@ -256,6 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 masker: Arc::new(masker(policy)?),
                 audit: audit.clone(),
                 max_body,
+                allow_binary: allow_binary_attachments,
                 metrics: Default::default(),
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;

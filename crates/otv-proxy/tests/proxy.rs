@@ -51,6 +51,7 @@ async fn harness() -> Harness {
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         max_body: 64 * 1024,
+        allow_binary: false,
         metrics: Default::default(),
     };
     let proxy = spawn(router(state)).await;
@@ -317,4 +318,42 @@ async fn metrics_count_masked_and_blocked_without_content() {
     assert!(m.contains("otv_masked_total{kind=\"rrn\"} 1"), "{m}");
     assert!(m.contains("otv_masked_total{kind=\"account\"} 1"), "{m}");
     assert!(!m.contains("900101") && !m.contains("456789"));
+}
+
+/// A resident registration number in a base64 document used to be forwarded
+/// with `x-otv-masked: 0`.
+#[tokio::test]
+async fn base64_attachments_are_inspected_or_blocked() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let h = harness().await;
+    let client = reqwest::Client::new();
+    let send = |media: &str, data: String| {
+        client
+            .post(format!("{}/v1/messages", h.proxy))
+            .json(
+                &json!({"messages": [{"role": "user", "content": [{"type": "document",
+                "source": {"type": "base64", "media_type": media, "data": data}}]}]}),
+            )
+            .send()
+    };
+
+    let text = "고객 900101-1234567 카드 4111 1111 1111 1111";
+    let resp = send("text/plain", STANDARD.encode(text)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-otv-masked"], "2");
+    let echoed: Value = resp.json().await.unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    let data = sent["messages"][0]["content"][0]["source"]["data"]
+        .as_str()
+        .unwrap();
+    let decoded = String::from_utf8(STANDARD.decode(data).unwrap()).unwrap();
+    assert_eq!(decoded, "고객 [REDACTED:RRN] 카드 [REDACTED:CARD]");
+
+    let resp = send("image/png", STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 415);
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(log.contains("uninspectable_attachment"));
+    assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 2);
 }
