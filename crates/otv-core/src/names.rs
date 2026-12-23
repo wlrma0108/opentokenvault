@@ -8,7 +8,9 @@
 //! 1. **label before**: `성명: 홍길동`, `예금주 홍길동`, `고객명=김민지`
 //! 2. **honorific / title after**: `홍길동 님`, `김민지 고객`, `박지성 감독`
 //! 3. **age or job in parentheses** (news style): `홍길동(45)`, `홍길동(45·회사원)`
-//! 4. **surname + 씨 / 모씨**: `박씨`, `김모(33)씨` (only the surname is reported)
+//! 4. **role before** (`고객 홍길동`, `차주 홍길동은`), unless the word is one
+//!    that ordinary text uses (`고객 정보를`, `차주 한도는`)
+//! 5. **surname + 씨 / 모씨**: `박씨`, `김모(33)씨` (only the surname is reported)
 //!
 //! Common words that begin with a surname syllable and are often followed by
 //! a title (정부 대표, 한국 대표, 이번 사장 …) are excluded by a stop list.
@@ -24,7 +26,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use regex::Regex;
 
 use crate::names_data::{
-    GIVEN_NAMES, LEFT_WORDS, STOP_WORDS, SYL_BIAS, SYL_FIRST, SYL_SECOND, SYL_UNSEEN,
+    GIVEN_NAMES, KNOWN_WORDS, LEFT_WORDS, STOP_WORDS, SYL_BIAS, SYL_FIRST, SYL_SECOND, SYL_UNSEEN,
 };
 
 /// Compound surnames first, so the alternation prefers them.
@@ -33,6 +35,23 @@ const SURNAMES: &str = "남궁|황보|제갈|선우|독고|사공|서문|동방|
 
 /// Labels that introduce a person's name in forms, records and prompts.
 const LABELS: &str = "성명|이름|성함|고객명|고객 성명|회원명|가입자명|가입자|예금주명|예금주|수취인명|수취인|송금인|입금자명|입금자|받는 ?분|보내는 ?분|받는 ?사람|보내는 ?사람|담당자명|담당자|신청인|신청자|계약자|피보험자|보험수익자|명의자|대표자|수령인|주문자|환자명|성명\\(한글\\)|(?i:name)";
+
+/// Roles in financial text that a bare name often follows. Unlike a label,
+/// a role is also followed by ordinary nouns, so the word itself is checked.
+const ROLES: &str = "고객|회원|차주|채무자|채권자|보증인|연대보증인|대출자|민원인|피해자|상속인|피상속인|직원|행원|상담원|보호자|투자자|대리인|신고인|의뢰인|임차인|임대인|본인|배우자|가맹점주|수익자|위임인";
+
+/// Given names common among older customers, for use behind a role. KLUE is
+/// news text and has few.
+const OLDER_GIVEN: &str = "영자|정자|순자|옥자|춘자|경자|숙자|명자|미자|말자|복자|화자|혜자|금자|길자|영숙|정숙|순옥|영순|정순|복순|말순|금순|옥순|춘식|영식|영수|영철|영호|길동|순이|점례|분이";
+
+/// Words of CRM and banking text that look like a name to the syllable model
+/// and that the learned tables lack.
+const CRM_WORDS: &[&str] = &["배정", "사은품", "연소득", "유효성", "하소연"];
+
+/// Log-odds a word needs behind a role: lower than [`SYL_THRESHOLD`], since
+/// the role is evidence too; higher if ordinary text uses the word.
+const ROLE_THRESHOLD: f32 = -2.0;
+const ROLE_KNOWN_THRESHOLD: f32 = 1.0;
 
 /// Honorifics that may follow a name directly or after one space.
 const HONORIFICS: &str = "님|씨|고객님|회원님";
@@ -287,11 +306,15 @@ const STOP: &[&str] = &[
 pub struct NameDetector {
     surnames: HashSet<&'static str>,
     given: HashSet<&'static str>,
+    /// [`OLDER_GIVEN`]: only behind a role (노숙자, 구분이)
+    older_given: HashSet<&'static str>,
     stop_prefix: HashSet<&'static str>,
     stop_exact: HashSet<&'static str>,
     /// first characters of [`HONORIFICS`] and [`TITLES`]
     title_first: HashSet<char>,
     left_words: HashSet<&'static str>,
+    roles: HashSet<&'static str>,
+    known: HashSet<&'static str>,
     syl_first: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     syl_second: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     /// label right before the candidate (anchored at the end of the window)
@@ -323,8 +346,11 @@ impl NameDetector {
         Self {
             surnames: SURNAMES.split('|').collect(),
             given: GIVEN_NAMES.iter().copied().collect(),
+            older_given: OLDER_GIVEN.split('|').collect(),
+            roles: ROLES.split('|').collect(),
+            known: KNOWN_WORDS.iter().copied().collect(),
             stop_prefix: STOP.iter().copied().collect(),
-            stop_exact: STOP_WORDS.iter().copied().collect(),
+            stop_exact: STOP_WORDS.iter().chain(CRM_WORDS).copied().collect(),
             left_words: LEFT_WORDS.iter().copied().collect(),
             syl_first: SYL_FIRST.iter().copied().collect(),
             syl_second: SYL_SECOND.iter().copied().collect(),
@@ -374,6 +400,9 @@ impl NameDetector {
         if labeled && next.is_none_or(|c| !is_hangul(c)) && self.given.contains(given) {
             return true;
         }
+        if free_end && self.role_before(text, start) && self.fits_role(&text[start..end], given) {
+            return true;
+        }
         let context = (free_end && self.given.contains(given))
             || (free_end && self.syllable_score(given) > SYL_THRESHOLD)
             || self.left_word(text, start)
@@ -405,6 +434,40 @@ impl NameDetector {
         };
         let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
         self.left_words.contains(word)
+    }
+
+    /// "고객 홍길동", "고객(홍길동)", "차주인 홍길동": a role right before.
+    fn role_before(&self, text: &str, start: usize) -> bool {
+        let before = text[..start].trim_end_matches([' ', ':', '(']);
+        if start - before.len() > 3 || before.len() == start {
+            return false;
+        }
+        let word = before.rsplit(|c| !is_hangul(c)).next().unwrap_or(before);
+        self.roles.contains(word)
+            || word
+                .strip_suffix(['인', '님'])
+                .is_some_and(|w| self.roles.contains(w))
+    }
+
+    /// Is `name` more likely a person than the noun that also follows a role?
+    fn fits_role(&self, name: &str, given: &str) -> bool {
+        if self.given.contains(given) || self.older_given.contains(given) {
+            return !self.stop_exact.contains(name);
+        }
+        if self.stopword(name) {
+            return false;
+        }
+        // "정보를", "한도로": a known noun and a particle
+        let last = name.char_indices().next_back().map_or(0, |(i, _)| i);
+        let inflected = self.known.contains(&name[..last])
+            && name[last..].starts_with(|c| PARTICLES.contains(c) || NOUN_ENDINGS.contains(c));
+        let known = inflected || self.known.contains(name);
+        self.syllable_score(given)
+            > if known {
+                ROLE_KNOWN_THRESHOLD
+            } else {
+                ROLE_THRESHOLD
+            }
     }
 
     fn title_may_follow(&self, rest: &str) -> bool {
@@ -555,6 +618,9 @@ const SYL_THRESHOLD: f32 = 1.0;
 /// First syllables of particles / suffixes that may follow a bare name.
 const PARTICLES: &str = "이가은는을를의와과도에한랑만께씨님측으";
 
+/// More endings that turn a two-syllable noun into a three-syllable word.
+const NOUN_ENDINGS: &str = "로들적화형별";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +641,38 @@ mod tests {
         assert_eq!(names("남궁민수 과장에게 전달"), vec!["남궁민수"]);
         assert_eq!(names("회사원 이철수(45)씨가"), vec!["이철수"]);
         assert_eq!(names("경찰은 박씨의 딸과 김모(33)씨를"), vec!["박", "김"]);
+    }
+
+    #[test]
+    fn a_role_in_a_banking_sentence_introduces_a_name() {
+        for (text, name) in [
+            ("고객 홍길동의 연체 사유를 요약해 줘", "홍길동"),
+            ("해당 고객(홍길동)에게 안내", "홍길동"),
+            ("차주 홍길동은 3개월 연체 중", "홍길동"),
+            ("보증인인 홍길동과 통화함", "홍길동"),
+            ("민원인: 홍길동", "홍길동"),
+            ("고객 이영자의 계좌", "이영자"),
+        ] {
+            assert_eq!(names(text), vec![name], "{text}");
+        }
+    }
+
+    #[test]
+    fn words_after_a_role_are_not_names() {
+        for text in [
+            "고객 정보를 요약해 줘",
+            "고객 성명과 연락처",
+            "고객 이탈률이 높다",
+            "고객 유효성을 확인",
+            "회원 전용의 상품",
+            "직원 이메일을 확인",
+            "고객 연소득은 얼마인가",
+            "고객 하소연이 많다",
+            "차주 한도를 조회",
+            "잠재고객 유치",
+        ] {
+            assert!(names(text).is_empty(), "{text}: {:?}", names(text));
+        }
     }
 
     #[test]

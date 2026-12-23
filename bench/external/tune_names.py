@@ -1,4 +1,5 @@
-"""Learn the name detector's data tables from the KLUE-NER *train* split.
+"""Learn the name detector's data tables from the KLUE-NER *train* split
+(and, for KNOWN_WORDS, the NSMC *train* split).
 
   python tune_names.py [--half a|b|all] [--otv PATH]
 
@@ -11,6 +12,9 @@ Writes crates/otv-core/src/names_data.rs with
   SYL_FIRST / SYL_SECOND / SYL_BIAS / SYL_UNSEEN
                naive-Bayes log-odds that a bare 3-syllable word starting
                with a surname is a person, from its 2nd and 3rd syllable
+  KNOWN_WORDS  surname-initial words of ordinary text, so that "고객 정보를" is
+               not read as a customer called 정보를: >= 2 uses in KLUE and
+               NSMC, at most 25% of the KLUE ones in a person name
   STOP_WORDS   strings the context rules reported on train that the KLUE
                annotators never tagged as a person (count >= 2)
 
@@ -46,6 +50,7 @@ _SRC = (ROOT / "crates/otv-core/src/names.rs").read_text()
 SURNAMES = set(re.search(r'const SURNAMES: &str = "(.*?)";', _SRC, re.S).group(1).replace("\\\n", "").split("|"))
 PARTICLES = set(re.search(r'const PARTICLES: &str = "(.*?)";', _SRC).group(1))
 LEFT_MIN, LEFT_PREC = 6, 0.85
+ROLE_THRESHOLD = float(re.search(r"const ROLE_THRESHOLD: f32 = (.*?);", _SRC).group(1))
 SYL_ALPHA, SYL_VOCAB = 1.0, 3000
 
 
@@ -98,6 +103,37 @@ def learn_syllables(sentences):
     return first, second, math.log(np_ / nn), lo(0, 0)
 
 
+ENDINGS = sorted(
+    "으로 에서 에게 까지 부터 처럼 보다 이나 이고 이다 입니다 하고 라고 에는 에도 으로는 에서는 이라 만 도 는 은 이 가 을 를 의 에 와 과 로 "
+    "들 들이 들은 들의 적 적인 하는 한 할 된 되는 하여 해 했다 합니다".split(),
+    key=len, reverse=True)
+
+
+def learn_known(sentences, reviews, score):
+    """Two- and three-syllable words, with and without a particle."""
+    used, ps = Counter(), Counter()
+
+    def add(text, gold):
+        for st, tok in tokens(text):
+            m = re.match("[가-힣]+", tok)
+            if not m or tok[0] not in SURNAMES:
+                continue
+            word = m.group()
+            forms = {word} | {word[: -len(e)] for e in ENDINGS if word.endswith(e)}
+            for w in forms:
+                if len(w) in (2, 3):
+                    (ps if any(s <= st < e for s, e in gold) else used)[w] += 1
+
+    for text, spans in sentences:
+        add(text, [(s, e) for s, e, t in spans if t == "PS"])
+    for text in reviews:
+        add(text, [])
+    known = {w for w, c in used.items() if c >= 2 and ps[w] <= c / 4}
+    # words the syllable model rejects by itself (names.rs ROLE_THRESHOLD)
+    # need no entry
+    return sorted(w for w in known if len(w) == 2 or score(w[1:]) > ROLE_THRESHOLD)
+
+
 def cargo_build():
     subprocess.run(["cargo", "build", "--release", "-q", "-p", "otv-bench"], cwd=ROOT, check=True)
 
@@ -119,6 +155,8 @@ def write(t, half):
         "/// Prior log-odds and the contribution of a syllable not in the tables.\n"
         f"pub(crate) const SYL_BIAS: f32 = {t['bias']:.4f};\n"
         f"pub(crate) const SYL_UNSEEN: f32 = {t['unseen']:.4f};\n\n"
+        "/// Words of ordinary text (KLUE and NSMC train) that begin like a surname.\n"
+        f"pub(crate) const KNOWN_WORDS: &[&str] = {q(t['known'])};\n\n"
         "/// Strings the context rules matched that annotators never tagged as a person.\n"
         f"pub(crate) const STOP_WORDS: &[&str] = {q(t['stop'])};\n"
     )
@@ -141,7 +179,10 @@ def learn(sentences, otv, half):
                 given[name[1:]] += 1
     names = sorted(g for g, c in given.items() if c >= MIN_GIVEN)
     first, second, bias, unseen = learn_syllables(sentences)
-    t = {"names": names, "left": learn_left(sentences), "first": first, "second": second,
+    with open(DATA / "nsmc_train.txt", encoding="utf-8") as f:
+        reviews = [c[1] for c in (line.rstrip("\n").split("\t") for line in f) if len(c) > 1]
+    score = lambda g: bias + first.get(g[0], unseen) + second.get(g[1], unseen)
+    t = {"known": learn_known(sentences, reviews, score), "names": names, "left": learn_left(sentences), "first": first, "second": second,
          "bias": bias, "unseen": unseen, "stop": []}
     # false positives of the rules with an empty stop list
     write(t, half)

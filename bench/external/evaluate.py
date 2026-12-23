@@ -203,7 +203,7 @@ def main():
     ap.add_argument("--otv", default=str(HERE.parents[1] / "target/release/otv-scan"))
     ap.add_argument("--systems", default="otv,presidio,koreanpii")
     ap.add_argument("--label", default="run")
-    ap.add_argument("--sets", default="inject,ids,names,nsmc,forms,secrets")
+    ap.add_argument("--sets", default="inject,ids,names,nsmc,forms,secrets,roles")
     a = ap.parse_args()
     d = HERE / "out" / a.phase
     results = {}
@@ -220,6 +220,7 @@ def main():
             "ids": IDS,
             "secrets": ["secret"],
             "names": ["name"],
+            "roles": ["name"],
             # names are everywhere in movie reviews and NSMC has no labels for
             # them; name quality is measured on KLUE (which also contains
             # NSMC-sourced sentences, annotated)

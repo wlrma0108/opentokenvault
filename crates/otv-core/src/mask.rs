@@ -354,9 +354,9 @@ mod tests {
         let out = m.mask_text(SAMPLE, &mut st);
         assert_eq!(
             out,
-            "고객 홍길동 [REDACTED:RRN], 카드 [REDACTED:CARD], [REDACTED:PHONE], [REDACTED:EMAIL]"
+            "고객 [REDACTED:NAME] [REDACTED:RRN], 카드 [REDACTED:CARD], [REDACTED:PHONE], [REDACTED:EMAIL]"
         );
-        assert_eq!(st.values().sum::<usize>(), 4);
+        assert_eq!(st.values().sum::<usize>(), 5);
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         let out = m.mask_text(SAMPLE, &mut MaskStats::new());
         assert_eq!(
             out,
-            "고객 홍길동 [REDACTED:RRN], 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
+            "고객 홍** [REDACTED:RRN], 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
         );
     }
 

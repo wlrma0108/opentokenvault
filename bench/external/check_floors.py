@@ -22,6 +22,9 @@ for k, f in floors.items():
 p, rec = pr(names)
 if p < 0.90 or rec < 0.38:
     bad.append(f"name: P={p:.3f} R={rec:.3f} (floor P>=0.90, R>=0.38)")
+p, rec = pr(r["roles/otv"]["counts"]["name"])
+if p < 0.98 or rec < 0.94:
+    bad.append(f"name behind a role: P={p:.3f} R={rec:.3f} (floor P>=0.98, R>=0.94)")
 # labelled values must always be found; bare ones where the shape is enough
 ids = r["ids/otv"]
 for k, c in ids["counts"].items():

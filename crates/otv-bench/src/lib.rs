@@ -494,7 +494,12 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         // "이름 RRN / 카드 CARD / 연락처 PHONE / EMAIL" in one line, with an
         // account number and amount mixed in as distractors.
         let mut text = String::from("고객 홍길동 ");
-        let mut labels = Vec::new();
+        let start = "고객 ".len();
+        let mut labels = vec![Label {
+            kind: PiiKind::Name,
+            start,
+            end: start + "홍길동".len(),
+        }];
         let parts: [(&str, Option<PiiKind>, Gen); 6] = [
             ("주민번호 ", Some(PiiKind::Rrn), gen_rrn),
             (" 카드 ", Some(PiiKind::CardNumber), gen_card),

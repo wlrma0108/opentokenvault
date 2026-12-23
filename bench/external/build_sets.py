@@ -34,6 +34,8 @@ Sets written to out/<phase>/:
                 fields, tool-call arguments (JSON in a string, with ASCII
                 escapes) and Hangul split into jamo (macOS). Gold = the values
                 that must not appear in what leaves the proxy
+  roles.jsonl   Faker names behind a role in five banking sentences written by
+                us ("고객 {}의 연체 사유를 요약해 줘")
   secrets.jsonl credentials in a KLUE sentence: random strings generated from
                 every gitleaks rule that recognises a format (rules that need
                 the vendor's name nearby are left out), and Faker passwords
@@ -226,6 +228,28 @@ def build_forms(out, seed, per_form=500):
     return n
 
 
+ROLE_TEMPLATES = [
+    "고객 {}의 연체 사유를 요약해 줘",
+    "차주 {}은 이번 달에 상환",
+    "회원 {} 탈퇴 처리",
+    "보증인 {}에게 통지서 발송",
+    "민원인 {}과 통화한 내용",
+]
+
+
+def build_roles(out, seed, count=2000):
+    rng = random.Random(f"roles-{seed}")
+    fk = Faker("ko_KR")
+    fk.seed_instance(f"roles-{seed}")
+    with open(out / "roles.jsonl", "w", encoding="utf-8") as f:
+        for n in range(count):
+            name, template = fk.name(), rng.choice(ROLE_TEMPLATES)
+            start = template.index("{")
+            gold = [{"kind": "name", "start": start, "end": start + len(name)}]
+            f.write(json.dumps({"id": f"role{n}", "text": template.format(name), "gold": gold}, ensure_ascii=False) + "\n")
+    return count
+
+
 PASSWORD_LABELS = {
     "env": "DB_PASSWORD={}",
     "yaml": "password: {}",
@@ -316,6 +340,7 @@ def build(phase, per_kind=1000):
     n += build_ids(out, klue, seed)
     n += build_forms(out, seed)
     n += build_secrets(out, klue, seed)
+    n += build_roles(out, seed)
 
     with open(DATA / nsmc_file, encoding="utf-8") as src, open(out / "nsmc.jsonl", "w", encoding="utf-8") as f:
         next(src)
