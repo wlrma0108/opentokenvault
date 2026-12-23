@@ -20,7 +20,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-NUMERIC = {"rrn", "card", "phone", "email", "account"}
+IDS = ["passport", "driver_license", "business_number"]
+# korean-pii detection type -> our category
+KOREANPII_MAP = {k: k for k in ["rrn", "card", "phone", "email", "account", "passport", "driver_license"]}
+KOREANPII_MAP["business"] = "business_number"
 
 # ---------------------------------------------------------------- systems
 
@@ -48,6 +51,9 @@ PRESIDIO_MAP = {
     "EMAIL_ADDRESS": "email",
     "PERSON": "name",
     "LOCATION": "address",
+    "KR_PASSPORT": "passport",
+    "KR_DRIVER_LICENSE": "driver_license",
+    "KR_BRN": "business_number",
 }
 
 
@@ -75,10 +81,16 @@ def presidio_engine():
     reg.load_predefined_recognizers(languages=["ko"], nlp_engine=nlp)
     # Korea-specific recognizers ship with Presidio but are not enabled by
     # default; enable them so the baseline gets its best shot.
-    from presidio_analyzer.predefined_recognizers import KrFrnRecognizer, KrRrnRecognizer
+    from presidio_analyzer.predefined_recognizers import (
+        KrBrnRecognizer,
+        KrDriverLicenseRecognizer,
+        KrFrnRecognizer,
+        KrPassportRecognizer,
+        KrRrnRecognizer,
+    )
 
-    reg.add_recognizer(KrRrnRecognizer())
-    reg.add_recognizer(KrFrnRecognizer())
+    for recognizer in (KrRrnRecognizer, KrFrnRecognizer, KrPassportRecognizer, KrDriverLicenseRecognizer, KrBrnRecognizer):
+        reg.add_recognizer(recognizer())
     reg.add_recognizer(EmailRecognizer(supported_language="ko"))
     reg.add_recognizer(CreditCardRecognizer(supported_language="ko"))
     reg.add_recognizer(PhoneRecognizer(supported_language="ko", supported_regions=("KR",)))
@@ -104,7 +116,11 @@ def run_koreanpii(rows):
     t = time.perf_counter()
     for r in rows:
         out.append(
-            [{"kind": d.type, "start": d.start, "end": d.end} for d in korean_pii.detect(r["text"]) if d.type in NUMERIC]
+            [
+                {"kind": KOREANPII_MAP[d.type], "start": d.start, "end": d.end}
+                for d in korean_pii.detect(r["text"])
+                if d.type in KOREANPII_MAP
+            ]
         )
     return out, time.perf_counter() - t
 
@@ -167,7 +183,7 @@ def main():
     ap.add_argument("--otv", default=str(HERE.parents[1] / "target/release/otv-scan"))
     ap.add_argument("--systems", default="otv,presidio,koreanpii")
     ap.add_argument("--label", default="run")
-    ap.add_argument("--sets", default="inject,names,nsmc")
+    ap.add_argument("--sets", default="inject,ids,names,nsmc")
     a = ap.parse_args()
     d = HERE / "out" / a.phase
     results = {}
@@ -175,11 +191,12 @@ def main():
         rows = load(d / f"{setname}.jsonl")
         cats = {
             "inject": ["rrn", "phone", "card", "email", "address"],
+            "ids": IDS,
             "names": ["name"],
             # names are everywhere in movie reviews and NSMC has no labels for
             # them; name quality is measured on KLUE (which also contains
             # NSMC-sourced sentences, annotated)
-            "nsmc": ["rrn", "phone", "card", "email", "account", "address"],
+            "nsmc": ["rrn", "phone", "card", "email", "account", "address", *IDS],
         }[setname.split("_")[0]]
         for sysname in a.systems.split(","):
             if sysname == "otv":
@@ -201,7 +218,7 @@ def main():
                 n = v.get("tp", 0) + v.get("fn", 0)
                 lf = v.get("leakfree", 0) / n if n else float("nan")
                 print(f"  {k:8s} P={p:.4f} R={r:.4f} leak-free={lf:.4f} tp={v.get('tp',0)} fp={v.get('fp',0)} fn={v.get('fn',0)}")
-            if setname == "inject":
+            if setname in ("inject", "ids"):
                 print("  sub-recall:", {k: round(v["hit"] / v["n"], 4) for k, v in s["sub_recall"].items()})
     out = d / f"results-{a.label}.json"
     out.write_text(json.dumps(results, ensure_ascii=False, indent=1))

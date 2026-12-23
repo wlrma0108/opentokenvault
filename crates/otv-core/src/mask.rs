@@ -75,11 +75,10 @@ pub enum PolicyError {
     /// The policy tokenizes but no vault was given.
     #[error("policy uses tokenize mode but no vault was configured")]
     MissingVault,
-    /// `partial` for 주민등록번호 keeps birth date and sex (`900101-1******`).
-    /// That is still personal data and part of a 고유식별정보, so it is not
-    /// allowed for egress.
-    #[error("partial masking is not allowed for RRN: birth date and sex digit would remain; use redact or tokenize")]
-    RrnPartial,
+    /// `partial` would leave part of a 고유식별정보 (for an RRN, birth date and
+    /// sex: `900101-1******`), so it is not allowed for egress.
+    #[error("partial masking is not allowed for {0}: part of a unique identifier would remain; use redact or tokenize")]
+    UniqueIdPartial(&'static str),
 }
 
 /// Applies a [`Policy`] using a [`Detector`] (and optionally a [`Vault`]).
@@ -91,13 +90,16 @@ pub struct Masker {
 
 impl Masker {
     /// Build a masker. Fails if the policy tokenizes but no vault is given,
-    /// or asks for partial masking of RRNs.
+    /// or asks for partial masking of a 고유식별정보.
     pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, PolicyError> {
         if policy.needs_vault() && vault.is_none() {
             return Err(PolicyError::MissingVault);
         }
-        if policy.mode_for(PiiKind::Rrn) == MaskMode::Partial {
-            return Err(PolicyError::RrnPartial);
+        if let Some(kind) = PiiKind::ALL
+            .into_iter()
+            .find(|k| k.is_unique_identifier() && policy.mode_for(*k) == MaskMode::Partial)
+        {
+            return Err(PolicyError::UniqueIdPartial(kind.label()));
         }
         Ok(Self {
             detector: Detector::new(),
@@ -194,15 +196,24 @@ fn normalize(kind: PiiKind, raw: &str) -> String {
     match kind {
         PiiKind::Email => raw.to_ascii_lowercase(),
         PiiKind::Name | PiiKind::Address => raw.split_whitespace().collect::<Vec<_>>().join(" "),
+        PiiKind::Passport => raw
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_uppercase())
+            .collect(),
         _ => raw.chars().filter(char::is_ascii_digit).collect(),
     }
 }
 
 fn partial(kind: PiiKind, raw: &str) -> String {
     match kind {
-        // Unreachable through `Masker::new` (RRN partial is rejected); kept
-        // total so the function stays safe if called directly.
-        PiiKind::Rrn => mask_digits_after(raw, 0),
+        // Unreachable through `Masker::new` (partial is rejected for unique
+        // identifiers); kept total so the function stays safe if called directly.
+        PiiKind::Rrn | PiiKind::Passport | PiiKind::DriverLicense => {
+            format!("[REDACTED:{}]", kind.label())
+        }
+        // 120-**-***** : tax office code only
+        PiiKind::BusinessNumber => mask_digits_where(raw, |i| i >= 3),
         // keep last 4 digits only (PCI DSS allows BIN+last4, we keep less)
         PiiKind::CardNumber => {
             let total = raw.chars().filter(char::is_ascii_digit).count();
@@ -242,10 +253,6 @@ fn partial(kind: PiiKind, raw: &str) -> String {
             format!("{} ***", kept.join(" "))
         }
     }
-}
-
-fn mask_digits_after(raw: &str, keep: usize) -> String {
-    mask_digits_where(raw, |i| i >= keep)
 }
 
 fn mask_digits_where(raw: &str, mask: impl Fn(usize) -> bool) -> String {
@@ -292,15 +299,43 @@ mod tests {
     fn partial_masking_formats() {
         assert!(matches!(
             Masker::new(Policy::uniform(MaskMode::Partial), None),
-            Err(PolicyError::RrnPartial)
+            Err(PolicyError::UniqueIdPartial(_))
         ));
         let mut policy = Policy::uniform(MaskMode::Partial);
-        policy.overrides.insert(PiiKind::Rrn, MaskMode::Redact);
+        for kind in PiiKind::ALL {
+            if kind.is_unique_identifier() {
+                policy.overrides.insert(kind, MaskMode::Redact);
+            }
+        }
         let m = Masker::new(policy, None).unwrap();
         let out = m.mask_text(SAMPLE, &mut MaskStats::new());
         assert_eq!(
             out,
             "고객 홍길동 [REDACTED:RRN], 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
+        );
+    }
+
+    #[test]
+    fn partial_is_rejected_for_every_unique_identifier() {
+        for kind in [PiiKind::Rrn, PiiKind::Passport, PiiKind::DriverLicense] {
+            let mut policy = Policy::default();
+            policy.overrides.insert(kind, MaskMode::Partial);
+            assert!(
+                matches!(Masker::new(policy, None), Err(PolicyError::UniqueIdPartial(l)) if l == kind.label())
+            );
+        }
+    }
+
+    #[test]
+    fn partial_business_number_keeps_the_office_code_only() {
+        let mut policy = Policy::default();
+        policy
+            .overrides
+            .insert(PiiKind::BusinessNumber, MaskMode::Partial);
+        let m = Masker::new(policy, None).unwrap();
+        assert_eq!(
+            m.mask_text("사업자 120-81-57465", &mut MaskStats::new()),
+            "사업자 120-**-*****"
         );
     }
 

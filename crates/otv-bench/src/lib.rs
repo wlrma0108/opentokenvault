@@ -204,6 +204,35 @@ fn gen_email(rng: &mut StdRng) -> String {
     )
 }
 
+/// `M12345678` or `M123A4567`; M and S are the ordinary passport types.
+fn gen_passport(rng: &mut StdRng) -> String {
+    let t = if rng.gen_bool(0.9) { 'M' } else { 'S' };
+    if rng.gen_bool(0.5) {
+        return format!("{t}{}", digits(rng, 8));
+    }
+    let letter = char::from(b'A' + rng.gen_range(0..26u8));
+    format!("{t}{}{letter}{}", digits(rng, 3), digits(rng, 4))
+}
+
+fn gen_driver_license(rng: &mut StdRng) -> String {
+    let region = rng.gen_range(11..=28);
+    format!(
+        "{region}-{}-{}-{}",
+        digits(rng, 2),
+        digits(rng, 6),
+        digits(rng, 2)
+    )
+}
+
+/// 3-2-5 digits with a valid check digit.
+fn gen_business_number(rng: &mut StdRng) -> String {
+    let body = format!("{}{}", rng.gen_range(101..=999), digits(rng, 6));
+    let check = (0..10)
+        .find(|d| otv_core::detect::business_number_checksum_ok(&format!("{body}{d}")))
+        .expect("one check digit fits");
+    group(&format!("{body}{check}"), &[3, 2, 5], "-")
+}
+
 // ---------- evasions: same identifiers, written to slip past naive regexes ----------
 
 fn fullwidth(s: &str) -> String {
@@ -356,6 +385,18 @@ const POSITIVES: [(&str, PiiKind, Gen); 4] = [
     ("email", PiiKind::Email, gen_email),
 ];
 
+/// Added after the corpus was first published; generated last, so the samples
+/// of the older classes stay the same for a given seed.
+const LATER_POSITIVES: [(&str, PiiKind, Gen); 3] = [
+    ("passport", PiiKind::Passport, gen_passport),
+    ("driver_license", PiiKind::DriverLicense, gen_driver_license),
+    (
+        "business_number",
+        PiiKind::BusinessNumber,
+        gen_business_number,
+    ),
+];
+
 const NEGATIVES: [(&str, Gen); 7] = [
     ("neg_bad_date_rrn", neg_bad_date_rrn),
     ("neg_luhn_fail_card", neg_luhn_fail_card),
@@ -372,15 +413,16 @@ fn wrap(rng: &mut StdRng, value: &str) -> (String, usize) {
     (format!("{pre}{value}{suf}"), pre.len())
 }
 
-/// Generate `per_class` samples for each positive and each negative class.
-/// Additionally `per_class` "mixed" samples contain one of every positive kind.
-pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
-    let mut rng = StdRng::seed_from_u64(seed);
-    let mut out = Vec::new();
-    for &(name, kind, g) in &POSITIVES {
+fn push_positives(
+    out: &mut Vec<Sample>,
+    rng: &mut StdRng,
+    classes: &[(&'static str, PiiKind, Gen)],
+    per_class: usize,
+) {
+    for &(name, kind, g) in classes {
         for _ in 0..per_class {
-            let v = g(&mut rng);
-            let (text, at) = wrap(&mut rng, &v);
+            let v = g(rng);
+            let (text, at) = wrap(rng, &v);
             out.push(Sample {
                 text,
                 labels: vec![Label {
@@ -392,6 +434,14 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
             });
         }
     }
+}
+
+/// Generate `per_class` samples for each positive and each negative class.
+/// Additionally `per_class` "mixed" samples contain one of every positive kind.
+pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut out = Vec::new();
+    push_positives(&mut out, &mut rng, &POSITIVES, per_class);
     for &(name, g) in &NEGATIVES {
         for _ in 0..per_class {
             let v = g(&mut rng);
@@ -471,6 +521,7 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
             source: "mixed",
         });
     }
+    push_positives(&mut out, &mut rng, &LATER_POSITIVES, per_class);
     out
 }
 

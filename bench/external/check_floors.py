@@ -22,6 +22,17 @@ for k, f in floors.items():
 p, rec = pr(names)
 if p < 0.90 or rec < 0.38:
     bad.append(f"name: P={p:.3f} R={rec:.3f} (floor P>=0.90, R>=0.38)")
+# labelled values must always be found; bare ones where the shape is enough
+ids = r["ids/otv"]
+for k, c in ids["counts"].items():
+    p, _ = pr(c)
+    if p < 0.98:
+        bad.append(f"{k}: P={p:.3f} (floor 0.98)")
+bare = {"passport_old": 0.99, "passport_new": 0.99, "license_dashed": 0.99, "business_as_published": 0.95}
+for sub, c in ids["sub_recall"].items():
+    floor = 0.99 if sub.endswith("+label") else bare.get(sub, 0.0)
+    if c["hit"] / c["n"] < floor:
+        bad.append(f"{sub}: R={c['hit'] / c['n']:.3f} (floor {floor})")
 fp = sum(c.get("fp", 0) for c in nsmc.values())
 if fp > 10:  # the 5 known hits are real e-mails / an address in reviews
     bad.append(f"nsmc findings {fp} > 10")

@@ -55,9 +55,13 @@ impl PolicyArgs {
                 .map_err(|e| format!("invalid policy file {}: {e}", p.display()))?,
             None => {
                 let mut p = Policy::uniform(self.mode.into());
-                // RRN partial keeps birth date + sex digit; never allowed (see PolicyError::RrnPartial)
+                // no part of a 고유식별정보 may remain (see PolicyError::UniqueIdPartial)
                 if matches!(self.mode, Mode::Partial) {
-                    p.overrides.insert(otv_core::PiiKind::Rrn, MaskMode::Redact);
+                    for kind in otv_core::PiiKind::ALL {
+                        if kind.is_unique_identifier() {
+                            p.overrides.insert(kind, MaskMode::Redact);
+                        }
+                    }
                 }
                 p
             }
