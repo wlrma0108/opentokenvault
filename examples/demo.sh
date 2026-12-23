@@ -29,11 +29,14 @@ cat "$WORK/audit.jsonl"
 ANCHOR=$($BIN verify-audit "$WORK/audit.jsonl" | sed 's/.*head=//')
 $BIN verify-audit "$WORK/audit.jsonl"
 
-step "4. 로그 한 글자 조작 -> 탐지"
+step "4. 기간별 반출 증거 리포트 (앞부분)"
+$BIN report "$WORK/audit.jsonl" | sed -n 1,32p
+
+step "5. 로그 한 글자 조작 -> 탐지"
 sed -i.bak 's/"rrn":1/"rrn":0/' "$WORK/audit.jsonl"
 $BIN verify-audit "$WORK/audit.jsonl" || true
 
-step "5. 로그를 통째로 새로 만들어도 외부 앵커로 탐지"
+step "6. 로그를 통째로 새로 만들어도 외부 앵커로 탐지"
 rm "$WORK/audit.jsonl"
 $BIN serve --upstream http://127.0.0.1:9999 --listen 127.0.0.1:8081 --audit-log "$WORK/audit.jsonl" 2>/dev/null &
 sleep 1

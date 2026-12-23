@@ -29,6 +29,7 @@
 mod answer;
 pub mod metrics;
 pub mod pdf;
+pub mod report;
 pub mod tls;
 
 use std::sync::Arc;

@@ -91,6 +91,20 @@ fn read_key(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+fn audit_verifier(
+    path: Option<&Path>,
+) -> Result<Option<AuditVerifier>, Box<dyn std::error::Error>> {
+    Ok(match path {
+        Some(p) => Some(AuditVerifier::from_pem(&read_key(p)?)?),
+        None => None,
+    })
+}
+
+fn parse_day(s: &str) -> Result<time::Date, String> {
+    time::Date::parse(s, time::macros::format_description!("[year]-[month]-[day]"))
+        .map_err(|_| "expected a day such as 2026-12-31".into())
+}
+
 /// Requests arrive unmasked, so without TLS only this host may connect
 /// unless the operator says otherwise.
 fn check_listen(listen: SocketAddr, tls: bool, allow_plaintext: bool) -> Result<(), String> {
@@ -179,6 +193,23 @@ enum Cmd {
         #[arg(long)]
         anchor: Option<String>,
         /// Ed25519 public key (PEM). Fails unless every entry is signed by it.
+        #[arg(long)]
+        public_key: Option<PathBuf>,
+    },
+    /// Verify an audit log and describe a period of it as Markdown: what was
+    /// sent, masked and refused, by system and by day.
+    Report {
+        path: PathBuf,
+        /// First day, e.g. 2026-12-01 (Korean time).
+        #[arg(long, value_parser = parse_day)]
+        from: Option<time::Date>,
+        /// Last day, included.
+        #[arg(long, value_parser = parse_day)]
+        to: Option<time::Date>,
+        /// As for verify-audit.
+        #[arg(long)]
+        anchor: Option<String>,
+        /// As for verify-audit.
         #[arg(long)]
         public_key: Option<PathBuf>,
     },
@@ -369,10 +400,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             anchor,
             public_key,
         } => {
-            let key = match &public_key {
-                Some(p) => Some(AuditVerifier::from_pem(&read_key(p)?)?),
-                None => None,
-            };
+            let key = audit_verifier(public_key.as_deref())?;
             match audit::verify_with(&path, anchor.as_deref(), key.as_ref()) {
                 Ok(r) => {
                     let signed = match &key {
@@ -382,6 +410,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     println!("OK entries={} head={}{signed}", r.entries, r.head_hash);
                 }
+                Err(e) => {
+                    eprintln!("TAMPERED: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Cmd::Report {
+            path,
+            from,
+            to,
+            anchor,
+            public_key,
+        } => {
+            let options = otv_proxy::report::Options {
+                from,
+                to,
+                anchor,
+                key: audit_verifier(public_key.as_deref())?,
+            };
+            match otv_proxy::report::render(&path, &options) {
+                Ok(report) => print!("{report}"),
                 Err(e) => {
                     eprintln!("TAMPERED: {e}");
                     std::process::exit(2);

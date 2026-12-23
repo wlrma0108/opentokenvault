@@ -227,10 +227,22 @@ pub fn verify_with(
     anchor: Option<&str>,
     key: Option<&AuditVerifier>,
 ) -> Result<VerifyReport, AuditError> {
+    verify_each(path, anchor, key, |_| {})
+}
+
+/// [`verify_with`], and hand every entry to `visit`. What `visit` collected
+/// means something only if the result is `Ok`.
+pub fn verify_each(
+    path: impl AsRef<Path>,
+    anchor: Option<&str>,
+    key: Option<&AuditVerifier>,
+    mut visit: impl FnMut(&AuditEntry),
+) -> Result<VerifyReport, AuditError> {
     let file = File::open(path)?;
     let mut found = anchor.is_none_or(|a| a == GENESIS);
     let report = verify_reader_with(BufReader::new(file), |line, e| {
         found |= anchor == Some(e.hash.as_str());
+        visit(e);
         match key {
             Some(key) => key
                 .check(e)
