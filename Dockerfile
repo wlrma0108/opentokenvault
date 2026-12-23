@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.89-slim AS build
+# Same Debian release as the runtime image: a newer glibc here gives a binary
+# that does not start there.
+FROM rust:1.89-slim-bookworm AS build
 WORKDIR /src
 # Build dependencies first so source edits do not recompile the world.
 COPY Cargo.toml Cargo.lock ./
