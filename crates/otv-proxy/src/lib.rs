@@ -67,6 +67,10 @@ pub struct AppState {
     pub pdf_reader: Option<otv_core::PdfReader>,
     /// Refuse callers that did not present a client certificate (mTLS).
     pub require_client_cert: bool,
+    /// Requests handled at the same time ([`request_slots`]); more get `503`.
+    pub request_slots: Arc<tokio::sync::Semaphore>,
+    /// Time a caller has to send its whole body.
+    pub body_timeout: std::time::Duration,
     /// Counters exposed at `/_otv/metrics`.
     pub metrics: Arc<metrics::Metrics>,
 }
@@ -77,14 +81,29 @@ pub fn mask_slots() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(cores))
 }
 
+/// Slots for requests in flight. Each holds a body of up to `max_body` bytes
+/// in memory, and connections that never finish would add up without a limit.
+pub fn request_slots(n: usize) -> Arc<tokio::sync::Semaphore> {
+    Arc::new(tokio::sync::Semaphore::new(n))
+}
+
 /// HTTP client with the proxy's security defaults: no redirects (a 3xx is
-/// returned to the caller as is), bounded connect and total time.
-pub fn upstream_client(timeout: std::time::Duration) -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(timeout)
-        .build()
+/// returned to the caller as is), bounded connect and total time. The
+/// `http_proxy` family of environment variables is ignored: where requests go
+/// is decided by the options alone.
+pub fn upstream_client(
+    timeout: std::time::Duration,
+    via: Option<reqwest::Proxy>,
+) -> reqwest::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().no_proxy();
+    match via {
+        Some(proxy) => builder.proxy(proxy),
+        None => builder,
+    }
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(std::time::Duration::from_secs(10))
+    .timeout(timeout)
+    .build()
 }
 
 /// Build the axum router. `/_otv/healthz` and `/_otv/metrics` are served
@@ -158,7 +177,11 @@ async fn admit(State(st): State<AppState>, req: Request, next: Next) -> Response
     };
     let method = known_method.then(|| req.method().as_str());
     let request_id = new_request_id();
-    let path = mask_path(&st.masker, req.uri().path(), &mut MaskStats::new());
+    let path = loggable_path(&mask_path(
+        &st.masker,
+        req.uri().path(),
+        &mut MaskStats::new(),
+    ));
     let _ = st.audit.append(
         "egress_blocked",
         &request_id,
@@ -185,16 +208,35 @@ fn strip_hop_by_hop(h: &mut HeaderMap) {
     h.remove("keep-alive");
 }
 
+/// Headers added on the way that describe the internal network.
+fn strip_internal(h: &mut HeaderMap) {
+    for name in [
+        "forwarded",
+        "via",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-forwarded-server",
+        "x-real-ip",
+        "x-original-forwarded-for",
+        "x-envoy-external-address",
+    ] {
+        h.remove(name);
+    }
+}
+
 /// Headers that carry credentials for the upstream. They are forwarded
 /// untouched: masking them would break authentication and they are the
 /// caller's own secrets, not customer data.
-const CREDENTIAL_HEADERS: [&str; 6] = [
+const CREDENTIAL_HEADERS: [&str; 7] = [
     "authorization",
     "proxy-authorization",
     "cookie",
     "x-api-key",
     "api-key",
     "x-goog-api-key",
+    "x-amz-security-token",
 ];
 
 /// Query parameters that carry the caller's credential for the upstream, as
@@ -215,19 +257,57 @@ const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b';')
     .remove(b'=');
 
+/// Percent-decode until nothing changes: servers behind servers decode twice.
+/// `None` if it goes on for longer than anyone encodes in good faith.
+fn decode_fully(s: &str) -> Option<String> {
+    let mut text = s.to_owned();
+    for _ in 0..4 {
+        let next = percent_encoding::percent_decode_str(&text)
+            .decode_utf8_lossy()
+            .into_owned();
+        if next == text {
+            return Some(text);
+        }
+        text = next;
+    }
+    None
+}
+
+/// Does the path climb out of the upstream's base path, or could a server
+/// read it that way?
+fn path_escapes(path: &str) -> bool {
+    path.split('/').any(|seg| match decode_fully(seg) {
+        Some(d) => d.split(['/', '\\']).any(|p| matches!(p, "." | "..")),
+        None => true,
+    })
+}
+
 /// Mask each path segment after percent-decoding it, so `hong%40bank.kr`
 /// is caught as well as `hong@bank.kr`. Untouched segments keep their
 /// original encoding byte for byte.
 pub fn mask_path(masker: &Masker, path: &str, stats: &mut MaskStats) -> String {
     path.split('/')
         .map(|seg| {
-            let decoded = percent_encoding::percent_decode_str(seg).decode_utf8_lossy();
+            let decoded = decode_fully(seg).unwrap_or_else(|| seg.to_owned());
             let masked = masker.mask_text(&decoded, stats);
             if masked == decoded {
                 seg.to_owned()
             } else {
                 percent_encoding::utf8_percent_encode(&masked, SEGMENT).to_string()
             }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A masked path as the logs may hold it. API paths are ASCII; a segment that
+/// is not may be a name no detector recognised.
+fn loggable_path(masked: &str) -> String {
+    masked
+        .split('/')
+        .map(|seg| match decode_fully(seg) {
+            Some(d) if d.is_ascii() && d.len() <= 128 => seg,
+            _ => "[NOT_LOGGED]",
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -258,7 +338,10 @@ fn mask_pairs(
             if credentials.contains(&k.as_ref()) && masker.is_secret(&v) {
                 return Ok((k.into_owned(), v.into_owned()));
             }
-            Ok((masker.inspect_text(&k, ins)?, masker.inspect_text(&v, ins)?))
+            Ok((
+                inspect_param(masker, &k, ins)?,
+                inspect_param(masker, &v, ins)?,
+            ))
         })
         .collect::<Result<Vec<(String, String)>, Uninspectable>>()?;
     if total(&ins.stats) == before {
@@ -269,21 +352,48 @@ fn mask_pairs(
         .finish())
 }
 
+/// Mask one decoded parameter, also if it was percent-encoded twice.
+fn inspect_param(
+    masker: &Masker,
+    text: &str,
+    ins: &mut Inspection,
+) -> Result<String, Uninspectable> {
+    let before = total(&ins.stats);
+    let masked = masker.inspect_text(text, ins)?;
+    if total(&ins.stats) > before || !text.contains('%') {
+        return Ok(masked);
+    }
+    let decoded = decode_fully(text).ok_or(Uninspectable)?;
+    let masked = masker.inspect_text(&decoded, ins)?;
+    Ok(if total(&ins.stats) > before {
+        masked
+    } else {
+        text.to_owned()
+    })
+}
+
 /// Mask header values in place. Errors if a non-credential header value is
 /// not visible ASCII (it could not be inspected).
 pub fn mask_headers(
     masker: &Masker,
     headers: &mut HeaderMap,
-    stats: &mut MaskStats,
+    ins: &mut Inspection,
 ) -> Result<(), String> {
+    // A name cannot be masked: the upstream would not know the header. Case
+    // is lost, so only what survives lower case is found.
+    let identifies = |name: &str| !masker.detector().scan(name).is_empty();
+    if headers.keys().any(|n| identifies(n.as_str())) {
+        return Err("(name not logged)".into());
+    }
     for (name, value) in headers.iter_mut() {
         if CREDENTIAL_HEADERS.contains(&name.as_str()) {
             continue;
         }
-        let text = value.to_str().map_err(|_| name.as_str().to_owned())?;
-        let masked = masker.mask_text(text, stats);
+        let failed = || name.as_str().to_owned();
+        let text = value.to_str().map_err(|_| failed())?;
+        let masked = inspect_param(masker, text, ins).map_err(|_| failed())?;
         if masked != text {
-            *value = masked.parse().map_err(|_| name.as_str().to_owned())?;
+            *value = masked.parse().map_err(|_| failed())?;
         }
     }
     Ok(())
@@ -328,11 +438,15 @@ fn mask_body(
     if masker.policy().restores() {
         ins.markers = Some(Markers::above(text));
     }
-    if ctype.starts_with("application/x-www-form-urlencoded") {
+    // What the body is counts, not what the header calls it: JSON labelled as
+    // a form or as text is still read field by field.
+    let form = ctype.starts_with("application/x-www-form-urlencoded");
+    let json = serde_json::from_str::<Value>(text).ok();
+    if form && !json.as_ref().is_some_and(|v| v.is_object() || v.is_array()) {
         let out = mask_query(masker, text, &mut ins)?;
         return Ok((out.into_bytes(), "form", ins));
     }
-    if let Ok(mut v) = serde_json::from_str::<Value>(text) {
+    if let Some(mut v) = json {
         masker.inspect_json(&mut v, &mut ins)?;
         let out = serde_json::to_vec(&v).expect("serializable");
         return Ok((out, "json", ins));
@@ -361,18 +475,41 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     };
     let mut url_ins = inspection();
     let path_only = mask_path(&st.masker, parts.uri.path(), &mut url_ins.stats);
+    let log_path = loggable_path(&path_only);
+    // `header` names the offending header, for the log.
+    let refuse = |reason: &'static str, status: StatusCode, msg: &str, header: Option<&str>| {
+        let mut detail = json!({"method": parts.method.as_str(), "path": log_path, "caller": caller, "reason": reason});
+        if let Some(name) = header {
+            detail["header"] = name.into();
+        }
+        let _ = st.audit.append("egress_blocked", &request_id, detail);
+        st.metrics.blocked(reason);
+        error(status, &request_id, msg)
+    };
     let refuse_attachment = || {
-        let _ = st.audit.append(
-            "egress_blocked",
-            &request_id,
-            json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "uninspectable_attachment"}),
-        );
-        st.metrics.blocked("uninspectable_attachment");
-        error(
+        refuse(
+            "uninspectable_attachment",
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            &request_id,
             "encoded attachment cannot be inspected",
+            None,
         )
+    };
+    if path_escapes(parts.uri.path()) {
+        return refuse(
+            "unsafe_path",
+            StatusCode::BAD_REQUEST,
+            "path contains dot segments",
+            None,
+        );
+    }
+    // Held until the answer is on its way, so it also bounds memory.
+    let Ok(_slot) = st.request_slots.try_acquire() else {
+        return refuse(
+            "too_many_requests",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many requests in flight",
+            None,
+        );
     };
     let path_q = match parts.uri.query() {
         Some(q) => match mask_pairs(&st.masker, q, &CREDENTIAL_PARAMS, &mut url_ins) {
@@ -382,37 +519,37 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         None => path_only.clone(),
     };
 
-    let mut header_stats = MaskStats::new();
+    let mut header_ins = Inspection::new(false);
     let mut headers = parts.headers.clone();
     strip_hop_by_hop(&mut headers);
-    if let Err(name) = mask_headers(&st.masker, &mut headers, &mut header_stats) {
-        let _ = st.audit.append(
-            "egress_blocked",
-            &request_id,
-            json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "uninspectable_header", "header": name}),
-        );
-        st.metrics.blocked("uninspectable_header");
-        return error(
+    strip_internal(&mut headers);
+    if let Err(name) = mask_headers(&st.masker, &mut headers, &mut header_ins) {
+        return refuse(
+            "uninspectable_header",
             StatusCode::BAD_REQUEST,
-            &request_id,
-            "header value cannot be inspected",
+            "header cannot be inspected",
+            Some(&name),
         );
     }
+    let header_stats = header_ins.stats;
 
-    let bytes = match to_bytes(body, st.max_body).await {
-        Ok(b) => b,
-        Err(_) => {
-            let _ = st.audit.append(
-                "egress_blocked",
-                &request_id,
-                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "body_too_large"}),
-            );
-            st.metrics.blocked("body_too_large");
-            return error(
+    let bytes = match tokio::time::timeout(st.body_timeout, to_bytes(body, st.max_body)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => {
+            return refuse(
+                "body_too_large",
                 StatusCode::PAYLOAD_TOO_LARGE,
-                &request_id,
                 "request body too large",
-            );
+                None,
+            )
+        }
+        Err(_) => {
+            return refuse(
+                "body_timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                "request body took too long",
+                None,
+            )
         }
     };
 
@@ -447,13 +584,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                     "JSON body could not be parsed for inspection",
                 ),
             };
-            let _ = st.audit.append(
-                "egress_blocked",
-                &request_id,
-                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": reason}),
-            );
-            st.metrics.blocked(reason);
-            return error(status, &request_id, msg);
+            return refuse(reason, status, msg, None);
         }
         // the masker panicked: nothing was inspected, so nothing leaves
         Err(_) => {
@@ -479,7 +610,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let detail = json!({
         "method": parts.method.as_str(),
         "caller": caller,
-        "path": path_only, // already masked; query string omitted entirely
+        "path": log_path, // already masked; query string omitted entirely
         "body_kind": body_kind,
         "bytes_in": bytes_in,
         "bytes_out": out_body.len(),
@@ -498,7 +629,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         );
     }
     let total = total(&ins.stats) + total(&url_ins.stats) + total(&header_stats);
-    tracing::info!(%request_id, method = %parts.method, path = %path_only, masked = total, "egress");
+    tracing::info!(%request_id, method = %parts.method, path = %log_path, masked = total, "egress");
 
     let url = format!("{}{}", st.upstream, path_q);
     let started = std::time::Instant::now();
@@ -509,6 +640,18 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         .body(out_body)
         .send()
         .await;
+
+    // What became of the request. The answer is already here, so a failure to
+    // record it does not hold it back; the next request will be refused.
+    let outcome = match &upstream {
+        Ok(r) => json!({"status": r.status().as_u16()}),
+        Err(e) if e.is_connect() => json!({"error": "not_connected"}),
+        Err(e) if e.is_timeout() => json!({"error": "timeout"}),
+        Err(_) => json!({"error": "failed"}),
+    };
+    if let Err(e) = st.audit.append("egress_result", &request_id, outcome) {
+        tracing::error!(%request_id, error = %e, "audit append failed");
+    }
 
     let resp = match upstream {
         Ok(r) => r,

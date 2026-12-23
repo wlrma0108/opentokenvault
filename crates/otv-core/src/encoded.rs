@@ -116,7 +116,30 @@ fn slot(map: &Map<String, Value>, key: &str) -> Slot {
         .iter()
         .any(|k| map.contains_key(*k));
     match key {
-        "signature" | "encrypted_content" | "thoughtSignature" | "thought_signature" => {
+        // Only where a provider puts them: under any other type these names
+        // would let a binary through.
+        "signature" if ty == Some("thinking") => Slot::ProviderOpaque,
+        "encrypted_content"
+            if ty.is_some_and(|t| {
+                ["reasoning", "web_search", "compaction"]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+            }) =>
+        {
+            Slot::ProviderOpaque
+        }
+        "thoughtSignature" | "thought_signature"
+            if map.len() == 1
+                || [
+                    "functionCall",
+                    "function_call",
+                    "text",
+                    "thought",
+                    "inlineData",
+                ]
+                .iter()
+                .any(|k| map.contains_key(*k)) =>
+        {
             Slot::ProviderOpaque
         }
         "data" if ty == Some("redacted_thinking") => Slot::ProviderOpaque,
@@ -706,6 +729,8 @@ mod tests {
         let mut png = PNG.to_vec();
         png.extend(noise(600));
         assert!(doc(json!({"signature": b64(png)}), false).is_err());
+        // the name alone is not enough
+        assert!(doc(json!({"signature": b64(noise(900))}), false).is_err());
     }
 
     #[test]

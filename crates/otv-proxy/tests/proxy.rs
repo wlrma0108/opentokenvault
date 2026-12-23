@@ -49,7 +49,7 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let state = AppState {
-        client: otv_proxy::upstream_client(std::time::Duration::from_secs(5)).unwrap(),
+        client: otv_proxy::upstream_client(std::time::Duration::from_secs(5), None).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(policy).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
@@ -60,6 +60,8 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
             env!("CARGO_BIN_EXE_otv-proxy").into(),
         )),
         require_client_cert: false,
+        request_slots: otv_proxy::request_slots(8),
+        body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
     };
     let proxy = spawn(router(state)).await;
@@ -107,7 +109,7 @@ async fn pii_never_reaches_upstream_and_is_audited() {
     assert!(sent.contains("연체 사유 요약"), "non-PII content preserved");
 
     let report = audit::verify(&h.audit_path).unwrap();
-    assert_eq!(report.entries, 1);
+    assert_eq!(report.entries, 2);
     let log = std::fs::read_to_string(&h.audit_path).unwrap();
     assert!(
         !log.contains("900101"),
@@ -363,7 +365,7 @@ async fn base64_attachments_are_inspected_or_blocked() {
     assert_eq!(resp.status(), 415);
     let log = std::fs::read_to_string(&h.audit_path).unwrap();
     assert!(log.contains("uninspectable_attachment"));
-    assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 2);
+    assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 3);
 }
 
 #[tokio::test]
@@ -554,4 +556,119 @@ async fn pdf_attachments_leave_as_masked_text() {
     }
     let log = std::fs::read_to_string(&h.audit_path).unwrap();
     assert!(log.contains(r#""pdf_as_text":1"#), "{log}");
+}
+
+/// Send bytes as they are; HTTP clients tidy up what these tests need.
+async fn raw(proxy: &str, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(proxy.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    s.write_all(request.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await.unwrap();
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn paths_cannot_climb_out_of_the_upstream_base() {
+    let h = harness().await;
+    for path in [
+        "/v1/../admin",
+        "/%2e%2e/admin",
+        "/a/%252e%252e%252fadmin",
+        "/a/..%5cadmin",
+    ] {
+        let out = raw(
+            &h.proxy,
+            &format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(out.starts_with("HTTP/1.1 400"), "{path}: {out}");
+    }
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(log.contains("unsafe_path") && !log.contains(r#""event":"egress""#));
+}
+
+#[tokio::test]
+async fn other_encodings_in_url_and_headers_are_read() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let h = harness().await;
+    let client = reqwest::Client::new();
+    let out = client
+        .get(format!(
+            "{}/v1/900101%252d1234567?q=010%252d1234%252d5678&rate=5%25",
+            h.proxy
+        ))
+        .header("x-note", STANDARD.encode("카드 4111 1111 1111 1111 고객"))
+        .header("x-mail", "hong%40bank.co.kr")
+        .header("x-forwarded-for", "10.1.2.3")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for leaked in [
+        "1234567",
+        "1234%252d",
+        "NDExMSAxMTExIDExMTEg",
+        "hong",
+        "10.1.2.3",
+    ] {
+        assert!(!out.contains(leaked), "{leaked} in {out}");
+    }
+    assert!(out.contains("rate=5%25"), "{out}");
+    let r = client
+        .get(&h.proxy)
+        .header("x-900101-1234567", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(!log.contains("1234567"), "{log}");
+}
+
+#[tokio::test]
+async fn a_wrong_content_type_does_not_change_what_is_read() {
+    let h = harness().await;
+    let body = r#"{"\uc774\ub984": "x", "a": "900101\u002d1234567"}"#;
+    for ctype in ["application/x-www-form-urlencoded", "text/plain"] {
+        let out = reqwest::Client::new()
+            .post(&h.proxy)
+            .header("content-type", ctype)
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(out.contains("[REDACTED:RRN]"), "{ctype}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_in_the_path_is_not_logged_and_the_outcome_is() {
+    let h = harness().await;
+    let url = format!("{}/customers/남궁옥분/notes", h.proxy);
+    reqwest::get(url).await.unwrap();
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(
+        log.contains("/customers/[NOT_LOGGED]/notes") || log.contains("REDACTED"),
+        "{log}"
+    );
+    assert!(!log.contains("%EB%82%A8"), "{log}");
+    assert!(log.contains(r#""event":"egress_result""#) && log.contains(r#""status":200"#));
+}
+
+#[tokio::test]
+async fn slow_and_excess_requests_are_turned_away() {
+    let h = harness().await;
+    let slow =
+        "POST /v1/x HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\nconnection: close\r\n\r\nabc";
+    let answers = futures_util::future::join_all((0..12).map(|_| raw(&h.proxy, slow))).await;
+    let count = |code: &str| answers.iter().filter(|a| a.contains(code)).count();
+    assert_eq!((count(" 408 "), count(" 503 ")), (8, 4), "{answers:?}");
 }

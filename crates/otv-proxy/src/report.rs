@@ -36,6 +36,9 @@ struct Sums {
     sent: u64,
     masked: BTreeMap<String, u64>,
     uninspected: u64,
+    answered: u64,
+    refused_by_upstream: u64,
+    unreachable: u64,
     blocked: BTreeMap<String, u64>,
 }
 
@@ -116,6 +119,11 @@ fn add(sums: &mut Sums, e: &AuditEntry) {
                 }
             }
         }
+        "egress_result" => match e.detail["status"].as_u64() {
+            Some(200..=399) => sums.answered += 1,
+            Some(_) => sums.refused_by_upstream += 1,
+            None => sums.unreachable += 1,
+        },
         "egress_blocked" => {
             let reason = e.detail["reason"].as_str().unwrap_or("");
             *sums.blocked.entry(reason.to_owned()).or_default() += 1;
@@ -168,6 +176,9 @@ fn write(
 
     let _ = writeln!(s, "\n## 2. 요약\n\n| | 건수 |\n|---|---:|");
     let _ = writeln!(s, "| 외부로 보낸 요청 | {} |", all.sent);
+    let _ = writeln!(s, "| └ 상대가 받아 답함 | {} |", all.answered);
+    let _ = writeln!(s, "| └ 상대가 오류로 답함 | {} |", all.refused_by_upstream);
+    let _ = writeln!(s, "| └ 연결 실패·시간 초과 | {} |", all.unreachable);
     let _ = writeln!(s, "| 보내기 전에 지운 정보 | {} |", all.masked_total());
     let _ = writeln!(s, "| 막은 요청 | {} |", all.blocked_total());
     let _ = writeln!(s, "| 검사하지 못하고 보낸 값 | {} |", all.uninspected);
@@ -228,7 +239,7 @@ fn write(
         "\n## 이 리포트가 증명하지 않는 것\n\n\
         - 프록시를 거치지 않고 나간 요청. 네트워크에서 다른 경로를 막았는지는 따로 확인해야 합니다.\n\
         - 탐지하지 못한 정보. 이름과 주소는 놓칠 수 있고, \"검사하지 못하고 보낸 값\"은 내용을 보지 않은 것입니다.\n\
-        - 상대가 요청을 받았는지. 기록은 보내기 직전에 남깁니다.\n",
+        - 결과가 적히지 않은 요청이 도착했는지. 보내기 직전과 답이 온 뒤에 따로 기록하므로, 그 사이에 멈추면 앞의 기록만 남습니다.\n",
     );
     s
 }
@@ -282,6 +293,9 @@ fn reason_ko(reason: &str) -> String {
         "non_text_body" => "텍스트가 아닌 본문",
         "unparsable_json" => "해석할 수 없는 JSON",
         "no_client_certificate" => "클라이언트 인증서 없음",
+        "unsafe_path" => "상위 경로로 벗어나는 주소",
+        "too_many_requests" => "동시 요청 상한 초과",
+        "body_timeout" => "본문 수신 시간 초과",
         "unsupported_method" => "허용하지 않는 메서드",
         other => return cell(other),
     }
@@ -309,6 +323,10 @@ mod tests {
             )
             .unwrap();
         }
+        log.append("egress_result", "a", json!({"status": 200}))
+            .unwrap();
+        log.append("egress_result", "a", json!({"error": "timeout"}))
+            .unwrap();
         log.append(
             "egress_blocked",
             "b",
@@ -324,6 +342,8 @@ mod tests {
         let r = render(&path, &Options::default()).unwrap();
         for line in [
             "| 외부로 보낸 요청 | 2 |",
+            "| └ 상대가 받아 답함 | 1 |",
+            "| └ 연결 실패·시간 초과 | 1 |",
             "| 보내기 전에 지운 정보 | 6 |",
             "| 막은 요청 | 1 |",
             "| 검사하지 못하고 보낸 값 | 2 |",

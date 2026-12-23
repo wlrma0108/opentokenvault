@@ -109,6 +109,11 @@ impl Masker {
         &self.policy
     }
 
+    /// The detector behind this masker.
+    pub fn detector(&self) -> &Detector {
+        &self.detector
+    }
+
     /// Mask all findings in `text`, accumulating counts into `stats`.
     pub fn mask_text(&self, text: &str, stats: &mut MaskStats) -> String {
         self.mask_value(None, text, stats, None)

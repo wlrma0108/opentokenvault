@@ -16,5 +16,6 @@ and credentials on their way to LLM APIs.
   for the caller only. The table lives in memory for one request.
 - **Audit log:** hash chain, Ed25519 signatures, external anchors,
   `verify-audit`, and `report` for a period as Markdown.
+- **Limits:** requests in flight, body size and time, dot segments in paths.
 - **Transport:** TLS and client certificates; plain HTTP only on loopback
   unless `--allow-plaintext` is given.

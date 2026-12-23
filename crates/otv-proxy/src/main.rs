@@ -138,6 +138,19 @@ enum Cmd {
         /// Upstream base URL (e.g. https://api.example.com).
         #[arg(long, env = "OTV_UPSTREAM")]
         upstream: String,
+        /// Reach the upstream through this HTTP proxy, e.g. the company's
+        /// forward proxy. http_proxy and https_proxy are ignored.
+        #[arg(long, env = "OTV_UPSTREAM_PROXY")]
+        upstream_proxy: Option<String>,
+        /// Accept a plain-HTTP upstream on another host.
+        #[arg(long, env = "OTV_ALLOW_PLAINTEXT_UPSTREAM")]
+        allow_plaintext_upstream: bool,
+        /// Requests handled at the same time; more are refused with 503.
+        #[arg(long, env = "OTV_MAX_REQUESTS", default_value_t = 128)]
+        max_requests: usize,
+        /// Seconds a caller has to send its request body.
+        #[arg(long, env = "OTV_BODY_TIMEOUT_SECS", default_value_t = 30)]
+        body_timeout_secs: u64,
         /// Audit log path (JSON Lines, hash-chained).
         #[arg(long, env = "OTV_AUDIT_LOG", default_value = "otv-audit.jsonl")]
         audit_log: PathBuf,
@@ -222,7 +235,7 @@ enum Cmd {
 
 /// Validate the upstream base URL. Masked traffic is still business data,
 /// so plain HTTP is only accepted for loopback (demos, sidecars).
-fn check_upstream(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn check_upstream(raw: &str, allow_plaintext: bool) -> Result<String, Box<dyn std::error::Error>> {
     let url = reqwest::Url::parse(raw).map_err(|e| format!("invalid --upstream {raw:?}: {e}"))?;
     if url.query().is_some()
         || url.fragment().is_some()
@@ -240,6 +253,12 @@ fn check_upstream(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     match url.scheme() {
         "https" => {}
         "http" if loopback => {}
+        "http" if !allow_plaintext => {
+            return Err(format!(
+                "refusing plain HTTP to {url}: use https, or pass --allow-plaintext-upstream"
+            )
+            .into())
+        }
         "http" => {
             tracing::warn!(upstream = %url, "upstream is plain HTTP on a non-loopback host; use HTTPS in production")
         }
@@ -325,6 +344,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Serve {
             listen,
             upstream,
+            upstream_proxy,
+            allow_plaintext_upstream,
+            max_requests,
+            body_timeout_secs,
             audit_log,
             audit_key,
             policy,
@@ -343,7 +366,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => None,
             };
             check_listen(listen, tls_config.is_some(), tls.allow_plaintext)?;
-            let upstream = check_upstream(&upstream)?;
+            let upstream = check_upstream(&upstream, allow_plaintext_upstream)?;
+            let via = upstream_proxy
+                .as_deref()
+                .map(reqwest::Proxy::all)
+                .transpose()?;
             let policy = policy.load()?;
             let audit = Arc::new(match &audit_key {
                 Some(path) => {
@@ -354,7 +381,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => otv_core::AuditLog::open(&audit_log)?,
             });
             let state = AppState {
-                client: upstream_client(Duration::from_secs(timeout_secs))?,
+                client: upstream_client(Duration::from_secs(timeout_secs), via)?,
                 upstream: upstream.clone(),
                 masker: Arc::new(Masker::new(policy)?),
                 audit: audit.clone(),
@@ -366,6 +393,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Pdf::Block => None,
                 },
                 require_client_cert: tls.tls_client_ca.is_some(),
+                request_slots: otv_proxy::request_slots(max_requests),
+                body_timeout: Duration::from_secs(body_timeout_secs),
                 metrics: Default::default(),
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;

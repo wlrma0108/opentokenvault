@@ -79,7 +79,7 @@ async fn harness(mutual: bool) -> Harness {
 
     let audit_path = dir.path().join("audit.jsonl");
     let state = AppState {
-        client: otv_proxy::upstream_client(Duration::from_secs(5)).unwrap(),
+        client: otv_proxy::upstream_client(Duration::from_secs(5), None).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(Policy::default()).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
@@ -88,6 +88,8 @@ async fn harness(mutual: bool) -> Harness {
         allow_binary: false,
         pdf_reader: None,
         require_client_cert: mutual,
+        request_slots: otv_proxy::request_slots(8),
+        body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
     };
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
