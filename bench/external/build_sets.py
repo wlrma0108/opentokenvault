@@ -23,6 +23,12 @@ Sets written to out/<phase>/:
                 random word boundary. Gold = that value. The carrier text and
                 the value generator are both third-party; we only choose the
                 insertion point. No context keyword is added on purpose.
+  ids.jsonl     same idea for passport, driver's licence and business numbers,
+                once bare and once behind the official field label (`+label`).
+                No public generator makes these, so: licence and passport
+                values are random digits in the formats Presidio's Korean
+                recognizers document; business numbers are the ones published
+                online that python-stdnum lists as test data
   nsmc.jsonl    movie reviews with no labels: any numeric finding is a
                 false-positive candidate (reviewed by hand, see RESULTS.md)
 
@@ -31,6 +37,7 @@ Offsets are Unicode character offsets.
 
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -117,6 +124,50 @@ def faker_value(fk, kind):
     raise ValueError(kind)
 
 
+def stdnum_brns():
+    text = (DATA / "stdnum_kr_brn.doctest").read_text(encoding="utf-8")
+    listed = text.split("numbers = '''")[1].split("... '''")[0]
+    return re.findall(r"^\.\.\. (\d[\d -]*\d)$", listed, flags=re.M)
+
+
+def id_values(fk, brns):
+    """(kind, sub, label, make value). Formats: Presidio 2.2.366, country_specific/korea."""
+    region = [str(r) for r in range(11, 27)] + ["28"]
+    lic = lambda sep: sep.join([fk.random_element(region), fk.numerify("%#"), fk.numerify("######"), fk.numerify("##")])
+    letter = lambda s: fk.random_element(s)
+    return [
+        ("passport", "passport_old", "여권번호", lambda: letter("MS") + fk.numerify("########")),
+        ("passport", "passport_new", "여권번호", lambda: letter("MS") + fk.bothify("###?####", letters="ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
+        ("passport", "passport_rare_type", "여권번호", lambda: letter("ROD") + fk.numerify("########")),
+        ("driver_license", "license_dashed", "운전면허번호", lambda: lic("-")),
+        ("driver_license", "license_plain", "운전면허번호", lambda: lic("")),
+        ("business_number", "business_as_published", "사업자등록번호", lambda: letter(brns)),
+        ("business_number", "business_plain", "사업자등록번호", lambda: re.sub(r"\D", "", letter(brns))),
+    ]
+
+
+def build_ids(out, klue, seed, per_sub=500):
+    rng = random.Random(f"ids-{seed}")
+    fk = Faker("ko_KR")
+    fk.seed_instance(f"ids-{seed}")
+    n = 0
+    with open(out / "ids.jsonl", "w", encoding="utf-8") as f:
+        for kind, sub, label, make in id_values(fk, stdnum_brns()):
+            for labelled in (False, True):
+                for _ in range(per_sub):
+                    words = rng.choice(klue)[0].split(" ")
+                    at = rng.randint(0, len(words))
+                    value = make()
+                    prefix = " ".join(words[:at] + ([label] if labelled else []))
+                    start = len(prefix) + (1 if prefix else 0)
+                    text = " ".join(([prefix] if prefix else []) + [value] + words[at:])
+                    assert text[start : start + len(value)] == value
+                    gold = [{"kind": kind, "sub": sub + ("+label" if labelled else ""), "start": start, "end": start + len(value)}]
+                    f.write(json.dumps({"id": f"ids{n}", "text": text, "gold": gold}, ensure_ascii=False) + "\n")
+                    n += 1
+    return n
+
+
 def build(phase, per_kind=1000):
     klue_file, nsmc_file, seed = PHASES[phase]
     out = HERE / "out" / phase
@@ -146,6 +197,8 @@ def build(phase, per_kind=1000):
                 gold = [{"kind": kind, "sub": sub, "start": start, "end": start + len(value)}]
                 f.write(json.dumps({"id": f"inj{n}", "text": new, "gold": gold}, ensure_ascii=False) + "\n")
                 n += 1
+
+    n += build_ids(out, klue, seed)
 
     with open(DATA / nsmc_file, encoding="utf-8") as src, open(out / "nsmc.jsonl", "w", encoding="utf-8") as f:
         next(src)

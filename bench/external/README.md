@@ -11,6 +11,8 @@
 | [KLUE-NER v1.1](https://github.com/KLUE-benchmark/KLUE) train / dev | CC BY-SA 4.0 | 문장(뉴스·위키·영화평)과 인명(`PS`) 정답 |
 | [NSMC](https://github.com/e9t/nsmc) train / test | CC0 1.0 | 실제 사용자 글에서의 오탐 |
 | [Faker](https://github.com/joke2k/faker) `ko_KR` | MIT | 주민번호·전화·카드·이메일·주소 값 |
+| [python-stdnum 2.2](https://github.com/arthurdejong/python-stdnum) 테스트 데이터 | LGPL-2.1+ | 온라인에 공개된 실제 사업자등록번호 목록 |
+| [Presidio 2.2.366](https://github.com/microsoft/presidio) 한국 인식기 | MIT | 여권·운전면허번호의 **형식** 정의(값은 Faker 난수) |
 
 데이터는 저장소에 넣지 않고 `fetch.sh`가 받아서 SHA-256을 대조합니다.
 
@@ -46,6 +48,7 @@ $ python name_breakdown.py blind2              # 이름 모양별 재현율
 - 주소·카드·전화의 **값**은 Faker 한 생성기에서 나옵니다. 다른 생성기나 실제 데이터에서는 형식 분포가
   다릅니다.
 - 계좌번호는 외부 평가 수단이 없습니다.
+- 여권·운전면허번호는 공개 생성기가 없어 형식만 외부 정의를 따른 난수입니다. 발급 분포나 오타는 반영하지 못합니다.
 - 끼워 넣기 방식은 실제 고객 상담 문장과 다릅니다. 금융권 실제 로그(비식별화된 것)로 재는 것이 다음
   단계입니다.
 - 사람이 판정한 오탐 분류(RESULTS.md의 "판정")는 한 명이 했습니다.

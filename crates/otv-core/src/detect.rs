@@ -5,6 +5,9 @@
 //! | kind          | validation                                                         |
 //! |---------------|--------------------------------------------------------------------|
 //! | `Rrn`         | YYMMDD must be a real calendar date, 7th digit must be 1–8          |
+//! | `Passport`    | type letter + 8 digits, or 3 digits + letter + 4 digits; rare types need a label |
+//! | `DriverLicense` | 2-2-6-2 layout with a region code; undashed only next to 면허    |
+//! | `BusinessNumber` | 3-2-5 layout with a valid check digit, or a label (사업자)      |
 //! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
 //! | `Phone`       | mobile 01x, landline area codes, 070, 050x; landlines need separators |
 //! | `Address`     | 시군구 + 도로명/동 + 번호 required                                  |
@@ -38,12 +41,19 @@ use serde::{Deserialize, Serialize};
 pub enum PiiKind {
     /// 주민등록번호 / 외국인등록번호 (resident / alien registration number).
     Rrn,
+    /// 여권번호 (Korean passport number), old `M12345678` or new `M123A4567`.
+    Passport,
+    /// 운전면허번호 (driver's licence number), `11-20-123456-01`.
+    DriverLicense,
     /// Payment card primary account number (PAN).
     CardNumber,
     /// Korean phone number: mobile, landline, internet (070) or 050x.
     Phone,
     /// E-mail address.
     Email,
+    /// 사업자등록번호 (business registration number), `120-81-57465`. For a
+    /// sole proprietor it points at one person.
+    BusinessNumber,
     /// Bank account number. Formats differ per bank and overlap with many
     /// other numbers, so it is only reported next to a context keyword
     /// (계좌, 입금, 이체, a bank name, "account", ...).
@@ -62,6 +72,9 @@ impl PiiKind {
     pub fn label(self) -> &'static str {
         match self {
             PiiKind::Rrn => "RRN",
+            PiiKind::Passport => "PASSPORT",
+            PiiKind::DriverLicense => "DRIVER_LICENSE",
+            PiiKind::BusinessNumber => "BUSINESS_NUMBER",
             PiiKind::CardNumber => "CARD",
             PiiKind::Phone => "PHONE",
             PiiKind::Email => "EMAIL",
@@ -75,15 +88,27 @@ impl PiiKind {
     ///
     /// E-mail goes first: an address token such as `01012345678@x.kr` is
     /// masked whole, instead of masking the digits and leaving `@x.kr`.
-    pub const ALL: [PiiKind; 7] = [
+    pub const ALL: [PiiKind; 10] = [
         PiiKind::Email,
+        PiiKind::Passport,
         PiiKind::Rrn,
+        PiiKind::DriverLicense,
         PiiKind::CardNumber,
         PiiKind::Phone,
+        PiiKind::BusinessNumber,
         PiiKind::AccountNumber,
         PiiKind::Address,
         PiiKind::Name,
     ];
+
+    /// 고유식별정보 (개인정보보호법 시행령 제19조): 주민·외국인등록번호, 여권번호,
+    /// 운전면허번호. No part of these may survive masking.
+    pub fn is_unique_identifier(self) -> bool {
+        matches!(
+            self,
+            PiiKind::Rrn | PiiKind::Passport | PiiKind::DriverLicense
+        )
+    }
 }
 
 /// A validated detection: byte range `[start, end)` in the scanned string.
@@ -104,14 +129,19 @@ pub struct Detector {
     phone: Regex,
     email: Regex,
     account_context: Regex,
+    passport_context: Regex,
+    license_context: Regex,
+    business_context: Regex,
+    /// Region name right before an old-style licence number (`서울 12-…`).
+    license_region: Regex,
     address: Regex,
     names: crate::names::NameDetector,
     /// Current calendar year: RRNs with a future birth date are rejected.
     this_year: u32,
 }
 
-/// Characters before an account-number candidate searched for a keyword.
-const ACCOUNT_CONTEXT_CHARS: usize = 24;
+/// Characters before a candidate searched for a keyword.
+const CONTEXT_CHARS: usize = 24;
 
 impl Default for Detector {
     fn default() -> Self {
@@ -142,6 +172,15 @@ impl Detector {
                 r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
             )
             .expect("valid regex"),
+            passport_context: Regex::new(r"(?i)여권|passport").expect("valid regex"),
+            license_context: Regex::new(r"(?i)면허|driver'?s? ?licen[sc]e|driving ?licen[sc]e")
+                .expect("valid regex"),
+            business_context: Regex::new(r"(?i)사업자|business (?:registration )?(?:number|no)")
+                .expect("valid regex"),
+            license_region: Regex::new(
+                r"(?:서울|부산|경기|강원|충북|충남|전북|전남|경북|경남|제주|대구|인천|광주|대전|울산)[ -]?$",
+            )
+            .expect("valid regex"),
             address: Regex::new(&address_pattern()).expect("valid regex"),
             names: crate::names::NameDetector::new(),
             this_year: current_year(),
@@ -151,7 +190,7 @@ impl Detector {
     /// Scan `text` and return non-overlapping findings sorted by position.
     ///
     /// When two candidates overlap, the higher-priority kind wins
-    /// (e-mail > RRN > card > phone > account).
+    /// (the order of [`PiiKind::ALL`]).
     pub fn scan(&self, original: &str) -> Vec<Finding> {
         let norm = Normalized::new(original);
         let text: &str = &norm.text;
@@ -186,6 +225,22 @@ impl Detector {
                 self.scan_rrns(text, &chains, &mut accepted);
                 continue;
             }
+            if kind == PiiKind::Passport {
+                self.scan_passports(text, &chains, &mut accepted);
+                continue;
+            }
+            if kind == PiiKind::DriverLicense {
+                scan_layouts(kind, text, &chains, &mut accepted, |g, start, _| {
+                    self.license_ok(text, g, start)
+                });
+                continue;
+            }
+            if kind == PiiKind::BusinessNumber {
+                scan_layouts(kind, text, &chains, &mut accepted, |g, start, end| {
+                    self.business_number_ok(text, g, start, end)
+                });
+                continue;
+            }
             if kind == PiiKind::CardNumber {
                 scan_cards(text, &chains, &mut accepted);
                 continue;
@@ -209,6 +264,9 @@ impl Detector {
                 PiiKind::Email => &self.email,
                 PiiKind::AccountNumber => unreachable!("handled by scan_accounts"),
                 PiiKind::Name => unreachable!("handled by names"),
+                PiiKind::Passport | PiiKind::DriverLicense | PiiKind::BusinessNumber => {
+                    unreachable!("handled above")
+                }
                 PiiKind::Address => &self.address,
             };
             // A rejected match restarts one character later (not after the
@@ -307,23 +365,101 @@ impl<'a> Normalized<'a> {
 }
 
 impl Detector {
-    /// A banking keyword must appear within [`ACCOUNT_CONTEXT_CHARS`]
-    /// characters before the candidate, with no other number (or masking
-    /// marker) in between, so the keyword belongs to *this* number. The cut
-    /// also keeps masking idempotent: a marker never lends context.
-    fn has_account_context(&self, text: &str, start: usize) -> bool {
+    /// `keyword` must appear within [`CONTEXT_CHARS`] characters before the
+    /// candidate, with no other number (or masking marker) in between, so the
+    /// keyword belongs to *this* number. The cut also keeps masking
+    /// idempotent: a marker never lends context.
+    fn has_context(keyword: &Regex, text: &str, start: usize) -> bool {
         let before = &text[..start];
         let from = before
             .char_indices()
             .rev()
-            .nth(ACCOUNT_CONTEXT_CHARS - 1)
+            .nth(CONTEXT_CHARS - 1)
             .map_or(0, |(i, _)| i);
         let window = &before[from..];
         let window = match window.rfind(|c: char| c.is_ascii_digit() || c == ']') {
             Some(i) => &window[i + 1..],
             None => window,
         };
-        self.account_context.is_match(window)
+        keyword.is_match(window)
+    }
+
+    /// Passport numbers: a type letter followed by 8 digits (`M12345678`) or,
+    /// since 2021, by 3 digits, a letter and 4 digits (`M123A4567`). M and S
+    /// are ordinary passports; the other types, and a letter split off by a
+    /// space or dash, are only reported next to 여권 / "passport".
+    ///
+    /// Right to left, so that in two numbers written back to back the first
+    /// one sees that the letter after it starts another passport number.
+    fn scan_passports(
+        &self,
+        text: &str,
+        chains: &[Vec<(usize, usize)>],
+        accepted: &mut Vec<Finding>,
+    ) {
+        let b = text.as_bytes();
+        let word = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+        for &(from, to) in chains.iter().rev().flat_map(|c| c.iter().rev()) {
+            let end = match to - from {
+                8 => to,
+                3 if b.get(to).is_some_and(u8::is_ascii_alphabetic)
+                    && b.len() >= to + 5
+                    && b[to + 1..to + 5].iter().all(u8::is_ascii_digit)
+                    && !b.get(to + 5).is_some_and(u8::is_ascii_digit) =>
+                {
+                    to + 5
+                }
+                _ => continue,
+            };
+            let split = from > 0 && matches!(b[from - 1], b' ' | b'-');
+            let Some(start) = from.checked_sub(1 + usize::from(split)) else {
+                continue;
+            };
+            let labelled_only = match b[start].to_ascii_uppercase() {
+                b'M' | b'S' => split,
+                b'R' | b'O' | b'D' | b'G' => true,
+                _ => continue,
+            };
+            let glued_before = start > 0 && word(b.get(start - 1));
+            let glued_after = word(b.get(end)) && !accepted.iter().any(|f| f.start == end);
+            if !glued_before
+                && !glued_after
+                && !accepted.iter().any(|f| f.start < end && start < f.end)
+                && (!labelled_only || Self::has_context(&self.passport_context, text, start))
+            {
+                accepted.push(Finding {
+                    kind: PiiKind::Passport,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+
+    /// Driver's licence: region (11–28), year, serial, check digits. The
+    /// check digit algorithm is not public. Next to 면허 the region is not
+    /// checked and the separators may be missing. Licences issued under the
+    /// old scheme print the region as a name: `서울 12-123456-01`.
+    fn license_ok(&self, text: &str, groups: &[usize], start: usize) -> bool {
+        let labelled = || Self::has_context(&self.license_context, text, start);
+        match groups {
+            [2, 2, 6, 2] => ("11"..="28").contains(&&text[start..start + 2]) || labelled(),
+            [2, 6, 2] => self.license_region.is_match(&text[..start]) || labelled(),
+            [12] => labelled(),
+            _ => false,
+        }
+    }
+
+    /// Business registration number: office (3), type (2), serial and check
+    /// digit (5). Next to 사업자 the check digit is not required and the
+    /// separators may be missing.
+    fn business_number_ok(&self, text: &str, groups: &[usize], start: usize, end: usize) -> bool {
+        let labelled = || Self::has_context(&self.business_context, text, start);
+        match groups {
+            [3, 2, 5] => business_number_checksum_ok(&text[start..end]) || labelled(),
+            [10] => labelled(),
+            _ => false,
+        }
     }
 
     /// Account numbers: within a chain of dash-separated digit groups, take
@@ -360,7 +496,9 @@ impl Detector {
                     }
                 }
                 match best {
-                    Some((j, start, end)) if self.has_account_context(text, start) => {
+                    Some((j, start, end))
+                        if Self::has_context(&self.account_context, text, start) =>
+                    {
                         accepted.push(Finding {
                             kind: PiiKind::AccountNumber,
                             start,
@@ -403,6 +541,43 @@ impl Detector {
                     _ => i += 1,
                 }
             }
+        }
+    }
+}
+
+/// Report runs of 1–4 whole digit groups that `ok(group lengths, start, end)`
+/// accepts, longest first. A run glued to more digits by `-` or `.` is part
+/// of a longer number and is skipped.
+fn scan_layouts(
+    kind: PiiKind,
+    text: &str,
+    chains: &[Vec<(usize, usize)>],
+    accepted: &mut Vec<Finding>,
+    ok: impl Fn(&[usize], usize, usize) -> bool,
+) {
+    for groups in chains {
+        let mut i = 0;
+        while i < groups.len() {
+            let mut lens = [0usize; 4];
+            let n = groups.len().min(i + 4) - i;
+            for (l, g) in lens.iter_mut().zip(&groups[i..i + n]) {
+                *l = g.1 - g.0;
+            }
+            let start = groups[i].0;
+            let hit = (1..=n).rev().find(|&k| {
+                let end = groups[i + k - 1].1;
+                ok(&lens[..k], start, end)
+                    && !chained(text, start, end)
+                    && !accepted.iter().any(|f| f.start < end && start < f.end)
+            });
+            if let Some(k) = hit {
+                accepted.push(Finding {
+                    kind,
+                    start,
+                    end: groups[i + k - 1].1,
+                });
+            }
+            i += hit.unwrap_or(1);
         }
     }
 }
@@ -632,6 +807,18 @@ pub fn rrn_legacy_checksum_ok(s: &str) -> bool {
     const W: [u32; 12] = [2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5];
     let sum: u32 = d[..12].iter().zip(W).map(|(&x, w)| x as u32 * w).sum();
     (11 - sum % 11) % 10 == d[12] as u32
+}
+
+/// 사업자등록번호 check digit (국세청): weights 1 3 7 1 3 7 1 3 5, plus the tens
+/// digit of the last product.
+pub fn business_number_checksum_ok(s: &str) -> bool {
+    let d = digits(s);
+    if d.len() != 10 {
+        return false;
+    }
+    const W: [u32; 9] = [1, 3, 7, 1, 3, 7, 1, 3, 5];
+    let sum: u32 = d[..9].iter().zip(W).map(|(&x, w)| x as u32 * w).sum();
+    (sum + d[8] as u32 * 5 / 10 + d[9] as u32).is_multiple_of(10)
 }
 
 /// Luhn (mod-10) checksum.
@@ -869,5 +1056,130 @@ mod tests {
     fn luhn_vectors() {
         assert!(luhn_ok(&digits("79927398713")));
         assert!(!luhn_ok(&digits("79927398710")));
+    }
+
+    /// (text, exact substring reported) for a single finding of `kind`.
+    fn assert_found(kind: PiiKind, cases: &[(&str, &str)]) {
+        let d = Detector::new();
+        for (text, want) in cases {
+            let f = d.scan(text);
+            assert_eq!(f.len(), 1, "{text:?} -> {f:?}");
+            assert_eq!(
+                (f[0].kind, &text[f[0].start..f[0].end]),
+                (kind, *want),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_passports() {
+        assert_found(
+            PiiKind::Passport,
+            &[
+                ("M12345678", "M12345678"),
+                ("여권번호는 M789C1234입니다", "M789C1234"),
+                ("S87654321 확인", "S87654321"),
+                ("고객여권m123a4567", "m123a4567"),
+                // types that are rare or no longer issued need the word 여권
+                ("여권 D11223344", "D11223344"),
+                ("passport no. R123A4567", "R123A4567"),
+                ("여권번호 M 12345678", "M 12345678"),
+                ("Ｍ１２３Ａ４５６７", "Ｍ１２３Ａ４５６７"),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_passport_lookalikes() {
+        for text in [
+            "A123B4567",
+            "M12A4567",
+            "M1234A567",
+            "M123AB567",
+            "M123A45678",
+            "M123456789",
+            "MM123A4567",
+            "M123A4567B",
+            "D11223344",       // rare type without the word 여권
+            "부품 M 12345678", // split without the word 여권
+        ] {
+            assert!(!kinds(text).contains(&PiiKind::Passport), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn detects_driver_licenses() {
+        assert_found(
+            PiiKind::DriverLicense,
+            &[
+                ("11-20-123456-01", "11-20-123456-01"),
+                ("면허 28 22 123456 12 입니다", "28 22 123456 12"),
+                // without separators only next to 면허
+                ("운전면허번호: 112012345601", "112012345601"),
+                ("driver's license 112012345601", "112012345601"),
+                // a mistyped region is still a licence number when labelled
+                ("운전면허 99-20-123456-01", "99-20-123456-01"),
+                // old form: region name instead of the region code
+                ("서울 12-123456-01", "12-123456-01"),
+                ("면허번호 12-123456-01", "12-123456-01"),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_driver_license_lookalikes() {
+        for text in [
+            "99-20-123456-01",    // no such region
+            "11-20-12345-01",     // short serial
+            "111-20-123456-01",   // longer first group
+            "11-20-123456-01-02", // part of a longer number
+            "261223135512",       // timestamp YYMMDDhhmmss
+            "모델 12-123456-01",  // old form without region or 면허
+        ] {
+            assert!(!kinds(text).contains(&PiiKind::DriverLicense), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn detects_business_numbers() {
+        // checksum-valid values are the public examples of python-stdnum
+        assert_found(
+            PiiKind::BusinessNumber,
+            &[
+                ("120-81-57465", "120-81-57465"),
+                ("(220 88 69974)", "220 88 69974"),
+                ("사업자등록번호 1208200052", "1208200052"),
+                // labelled: masked even if the check digit is wrong
+                ("사업자번호 123-45-67890", "123-45-67890"),
+            ],
+        );
+    }
+
+    #[test]
+    fn rejects_business_number_lookalikes() {
+        for text in [
+            "120-81-57464",         // bad check digit
+            "1208200052",           // no separators, no label
+            "120-81-574655",        // too long
+            "120-81-57465-1",       // part of a longer number
+            "사업자 010-1234-5678", // a phone number stays a phone number
+        ] {
+            assert!(!kinds(text).contains(&PiiKind::BusinessNumber), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn labels_belong_to_the_nearest_number() {
+        assert_eq!(
+            kinds("여권 M123A4567 면허 11-20-123456-01 계좌 110-123-456789"),
+            vec![
+                PiiKind::Passport,
+                PiiKind::DriverLicense,
+                PiiKind::AccountNumber
+            ]
+        );
+        // the label belongs to the first number only
+        assert_eq!(kinds("여권 M12345678, D11223344"), vec![PiiKind::Passport]);
     }
 }
