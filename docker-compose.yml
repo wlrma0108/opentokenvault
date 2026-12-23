@@ -11,6 +11,7 @@ services:
     environment:
       OTV_UPSTREAM: http://upstream:9999
       OTV_POLICY: /etc/otv/policy.json
+      OTV_ALLOW_PLAINTEXT: "true"   # demo only; see "내부 구간 TLS" in the README
     volumes:
       - ./examples/policy.json:/etc/otv/policy.json:ro
       - otv-audit:/data

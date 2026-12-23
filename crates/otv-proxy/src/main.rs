@@ -69,6 +69,42 @@ impl PolicyArgs {
     }
 }
 
+/// The hop from the application to the proxy, before masking.
+#[derive(clap::Args)]
+struct TlsArgs {
+    /// Server certificate chain (PEM). Serves HTTPS instead of HTTP.
+    #[arg(long, env = "OTV_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+    /// Private key (PEM) of the server certificate.
+    #[arg(long, env = "OTV_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
+    /// CA (PEM) that signs client certificates. Callers must then present
+    /// one, and the audit log names the caller of every request.
+    #[arg(long, env = "OTV_TLS_CLIENT_CA", requires = "tls_cert")]
+    tls_client_ca: Option<PathBuf>,
+    /// Accept plain HTTP from other hosts, e.g. behind a service mesh that
+    /// already encrypts this hop.
+    #[arg(long, env = "OTV_ALLOW_PLAINTEXT")]
+    allow_plaintext: bool,
+}
+
+/// Requests arrive unmasked, so without TLS only this host may connect
+/// unless the operator says otherwise.
+fn check_listen(listen: SocketAddr, tls: bool, allow_plaintext: bool) -> Result<(), String> {
+    if tls || listen.ip().is_loopback() {
+        return Ok(());
+    }
+    if !allow_plaintext {
+        return Err(format!(
+            "refusing plain HTTP on {listen}: requests carry unmasked customer data on this hop. \
+            Set --tls-cert and --tls-key (and --tls-client-ca to authenticate callers), \
+            or pass --allow-plaintext if something else encrypts it."
+        ));
+    }
+    tracing::warn!(%listen, "plain HTTP: unmasked data reaches the proxy unencrypted");
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the proxy.
@@ -98,12 +134,22 @@ enum Cmd {
         /// content cannot be inspected. Each one is counted in the audit log.
         #[arg(long, env = "OTV_ALLOW_BINARY_ATTACHMENTS")]
         allow_binary_attachments: bool,
+        #[command(flatten)]
+        tls: TlsArgs,
     },
     /// Exit 0 if the proxy at URL answers its health check (for container
     /// HEALTHCHECK in images without curl).
     Health {
-        #[arg(long, default_value = "http://127.0.0.1:8080/_otv/healthz")]
+        #[arg(
+            long,
+            env = "OTV_HEALTH_URL",
+            default_value = "http://127.0.0.1:8080/_otv/healthz"
+        )]
         url: String,
+        /// CA certificate (PEM) that signed the proxy's own certificate. The
+        /// host in the URL must be a name in that certificate.
+        #[arg(long, env = "OTV_HEALTH_CA")]
+        ca: Option<PathBuf>,
     },
     /// Mask stdin and print the result (counts go to stderr).
     Scan {
@@ -247,7 +293,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout_secs,
             allow_ephemeral_vault,
             allow_binary_attachments,
+            tls,
         } => {
+            let tls_config = match (&tls.tls_cert, &tls.tls_key) {
+                (Some(cert), Some(key)) => Some(otv_proxy::tls::server_config(
+                    cert,
+                    key,
+                    tls.tls_client_ca.as_deref(),
+                )?),
+                _ => None,
+            };
+            check_listen(listen, tls_config.is_some(), tls.allow_plaintext)?;
             let upstream = check_upstream(&upstream)?;
             let policy = policy.load()?;
             if tokenizes(&policy) && !allow_ephemeral_vault {
@@ -266,13 +322,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 audit: audit.clone(),
                 max_body,
                 allow_binary: allow_binary_attachments,
+                require_client_cert: tls.tls_client_ca.is_some(),
                 metrics: Default::default(),
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;
-            tracing::info!(%listen, %upstream, audit = %audit_log.display(), head = %audit.head(), "otv-proxy listening");
-            axum::serve(listener, router(state))
-                .with_graceful_shutdown(shutdown_signal())
-                .await?;
+            tracing::info!(%listen, tls = tls_config.is_some(), client_certs = state.require_client_cert, %upstream, audit = %audit_log.display(), head = %audit.head(), "otv-proxy listening");
+            match tls_config {
+                Some(config) => {
+                    let app =
+                        router(state).into_make_service_with_connect_info::<otv_proxy::tls::Peer>();
+                    axum::serve(otv_proxy::tls::TlsListener::new(listener, config), app)
+                        .with_graceful_shutdown(shutdown_signal())
+                        .await?;
+                }
+                None => {
+                    axum::serve(listener, router(state))
+                        .with_graceful_shutdown(shutdown_signal())
+                        .await?;
+                }
+            }
         }
         Cmd::Scan { policy } => {
             let mut input = String::new();
@@ -294,9 +362,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Cmd::Health { url } => {
-            let ok = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
+        Cmd::Health { url, ca } => {
+            let mut client = reqwest::Client::builder().timeout(Duration::from_secs(3));
+            if let Some(path) = ca {
+                let pem = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                client = client.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
+            }
+            let ok = client
                 .build()?
                 .get(&url)
                 .send()
@@ -314,4 +386,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_http_is_loopback_only_unless_allowed() {
+        let local: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let public: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert!(check_listen(local, false, false).is_ok());
+        assert!(check_listen(public, false, false).is_err());
+        assert!(check_listen(public, true, false).is_ok());
+        assert!(check_listen(public, false, true).is_ok());
+    }
+
+    #[test]
+    fn tls_flags_only_work_together() {
+        let parse = |args: &[&str]| {
+            let base = ["otv-proxy", "serve", "--upstream", "http://127.0.0.1:9"];
+            Cli::try_parse_from(base.iter().chain(args)).is_ok()
+        };
+        assert!(parse(&["--tls-cert", "c", "--tls-key", "k"]));
+        assert!(!parse(&["--tls-cert", "c"]));
+        assert!(!parse(&["--tls-key", "k"]));
+        // a client CA without a server certificate must not silently serve HTTP
+        assert!(!parse(&["--tls-client-ca", "ca"]));
+    }
 }

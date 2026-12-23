@@ -169,6 +169,26 @@ LLM API는 첨부 파일을 JSON 안의 base64 문자열로 받습니다. 이 �
 | 감사로그 쓰기 실패 | `503`, 업스트림 호출 안 함 |
 | 업스트림의 3xx 리다이렉트 | 따라가지 않고 그대로 반환(다른 호스트로 튕겨 보내기 방지) |
 
+**내부 구간 TLS와 호출자 인증.** 앱에서 프록시까지는 마스킹 **전** 원문이 오가는 구간입니다. 그래서 다른 호스트에서
+접속할 수 있는 주소로는 평문 HTTP를 열지 않습니다. 서비스 메시처럼 이 구간을 이미 암호화하는 것이 있을 때만
+`--allow-plaintext`로 엽니다.
+
+```bash
+otv-proxy serve --listen 0.0.0.0:8443 --upstream https://api.example.com \
+  --tls-cert server.pem --tls-key server.key --tls-client-ca apps-ca.pem
+```
+
+`--tls-client-ca`를 주면 앱도 인증서를 내야 하고(mTLS), 감사로그의 모든 항목에 호출한 앱이 남습니다.
+
+| 호출자 | 처리 |
+|---|---|
+| 지정한 CA가 서명한 인증서 | 전달. `caller`에 이름(SAN의 DNS·URI, 없으면 CN)과 인증서 SHA-256 기록 |
+| 인증서 없음 | `401` + 차단 기록. 헬스체크만 예외(쿠버네티스 프로브는 인증서를 낼 수 없음) |
+| 다른 CA의 인증서, 만료된 인증서 | TLS 핸드셰이크 실패, 경고 로그 |
+
+인증서는 시작할 때 읽으므로 갱신하면 다시 띄워야 합니다. 폐기 목록(CRL)은 확인하지 않으니 짧은 유효기간의
+인증서를 쓰세요. CA가 서명한 앱은 모두 허용하며, 앱별 정책은 아직 없습니다.
+
 업스트림 호출은 연결 10초, 전체 300초(`OTV_TIMEOUT_SECS`) 제한이 있고, 감사로그의 경로는
 마스킹된 값만, 쿼리스트링은 아예 남기지 않습니다.
 
@@ -287,6 +307,8 @@ Presidio는 외국 인명까지 포함한 이름 재현율이 훨씬 높습니�
 | 경로·쿼리·헤더에 식별자를 실어 우회 | URL·헤더 디코딩 후 마스킹 |
 | 바이너리/압축 본문, 이상한 헤더 바이트로 우회 | 검사 불가 요청 차단 |
 | JSON 속 base64 첨부에 식별자를 실어 보냄 | 디코딩 후 마스킹, 디코딩할 수 없으면 차단 |
+| 내부망에서 마스킹 전 원문 도청 | TLS, 루프백이 아닌 주소의 평문 HTTP 거부 |
+| 승인되지 않은 앱이 프록시를 사용, 호출자 불명 | 클라이언트 인증서 필수(mTLS), 감사로그에 호출자 기록 |
 | 업스트림 리다이렉트로 다른 호스트에 전달 | 리다이렉트 미추적 |
 | 사고 후 로그 조작 | 해시체인 검증, 깨진 체인에 append 거부 |
 | 두 프로세스가 같은 로그에 기록해 체인이 갈라짐 | 배타적 파일 잠금, 쓰기 실패 후 추가 기록 거부, 권한 0600 |
@@ -316,7 +338,8 @@ cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy exam
 
 환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_POLICY`,
 `OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`, `OTV_LOG_FORMAT=json`, `OTV_ALLOW_EPHEMERAL_VAULT`,
-`OTV_ALLOW_BINARY_ATTACHMENTS`.
+`OTV_ALLOW_BINARY_ATTACHMENTS`, `OTV_TLS_CERT`, `OTV_TLS_KEY`, `OTV_TLS_CLIENT_CA`, `OTV_ALLOW_PLAINTEXT`,
+`OTV_HEALTH_URL`, `OTV_HEALTH_CA`.
 
 ## 운영과 배포
 

@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.89-slim AS build
+# Same Debian release as the runtime image: a newer glibc here gives a binary
+# that does not start there.
+FROM rust:1.89-slim-bookworm AS build
 WORKDIR /src
 # Build dependencies first so source edits do not recompile the world.
 COPY Cargo.toml Cargo.lock ./
@@ -21,6 +23,9 @@ ENV OTV_LISTEN=0.0.0.0:8080 OTV_AUDIT_LOG=/data/otv-audit.jsonl OTV_LOG_FORMAT=j
 USER 65532:65532
 EXPOSE 8080
 VOLUME ["/data"]
+# With TLS set OTV_HEALTH_URL=https://<name in the certificate>:8080/_otv/healthz
+# and OTV_HEALTH_CA. Listening on 0.0.0.0 needs OTV_TLS_CERT and OTV_TLS_KEY,
+# or an explicit OTV_ALLOW_PLAINTEXT=true.
 HEALTHCHECK --interval=15s --timeout=4s --retries=3 \
-  CMD ["/usr/local/bin/otv-proxy", "health", "--url", "http://127.0.0.1:8080/_otv/healthz"]
+  CMD ["/usr/local/bin/otv-proxy", "health"]
 ENTRYPOINT ["/usr/local/bin/otv-proxy", "serve"]

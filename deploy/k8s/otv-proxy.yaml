@@ -35,9 +35,16 @@ spec:
             - { name: OTV_UPSTREAM, value: "https://api.llm-vendor.example" }
             - { name: OTV_POLICY, value: /etc/otv/policy.json }
             - { name: OTV_LOG_FORMAT, value: json }
-          ports: [{ name: http, containerPort: 8080 }]
-          readinessProbe: { httpGet: { path: /_otv/healthz, port: http }, periodSeconds: 5 }
-          livenessProbe: { httpGet: { path: /_otv/healthz, port: http }, periodSeconds: 15 }
+            # mTLS: apps present a certificate signed by ca.crt, and the audit
+            # log names them. Certificates are read at start: roll the pods
+            # after renewal.
+            - { name: OTV_TLS_CERT, value: /etc/otv-tls/tls.crt }
+            - { name: OTV_TLS_KEY, value: /etc/otv-tls/tls.key }
+            - { name: OTV_TLS_CLIENT_CA, value: /etc/otv-tls/ca.crt }
+          ports: [{ name: https, containerPort: 8080 }]
+          # the health check is the only path open without a client certificate
+          readinessProbe: { httpGet: { path: /_otv/healthz, port: https, scheme: HTTPS }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /_otv/healthz, port: https, scheme: HTTPS }, periodSeconds: 15 }
           resources:
             requests: { cpu: 100m, memory: 64Mi }
             limits: { memory: 256Mi }
@@ -48,7 +55,10 @@ spec:
           volumeMounts:
             - { name: audit, mountPath: /data }
             - { name: policy, mountPath: /etc/otv, readOnly: true }
+            - { name: tls, mountPath: /etc/otv-tls, readOnly: true }
       volumes:
+        - name: tls
+          secret: { secretName: otv-proxy-tls }   # tls.crt, tls.key, ca.crt (e.g. a cert-manager Certificate)
         - name: policy
           configMap: { name: otv-policy }
   volumeClaimTemplates:
@@ -62,7 +72,7 @@ kind: Service
 metadata: { name: otv-proxy, namespace: otv }
 spec:
   selector: { app: otv-proxy }
-  ports: [{ name: http, port: 80, targetPort: http }]
+  ports: [{ name: https, port: 443, targetPort: https }]
 ---
 # The control that makes the proxy mandatory: without it an app can call the
 # LLM API directly and nothing above matters.
