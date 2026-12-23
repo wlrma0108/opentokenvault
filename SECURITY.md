@@ -18,7 +18,7 @@ a request.
 Known limitations (documented, not vulnerabilities): names and free-text
 addresses are not detected; response bodies are not inspected; the vault and
 its keys are in memory only; a 13–19 digit number that passes Luhn and an
-issuer prefix is treated as a card.
+issuer prefix is treated as a card; bank account numbers are only detected next to a banking keyword.
 
 ## Test data
 

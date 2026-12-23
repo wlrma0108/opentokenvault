@@ -51,6 +51,7 @@ async fn harness() -> Harness {
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         max_body: 64 * 1024,
+        metrics: Default::default(),
     };
     let proxy = spawn(router(state)).await;
     Harness {
@@ -284,4 +285,36 @@ async fn unicode_lookalikes_do_not_bypass_the_proxy() {
         sent.contains("[REDACTED:PHONE]") && !sent.contains('\u{200B}'),
         "{sent}"
     );
+}
+
+#[tokio::test]
+async fn metrics_count_masked_and_blocked_without_content() {
+    let h = harness().await;
+    let c = reqwest::Client::new();
+    c.post(format!("{}/v1/x", h.proxy))
+        .json(&json!({"m": "900101-1234567 환불 계좌 110-123-456789"}))
+        .send()
+        .await
+        .unwrap();
+    c.post(format!("{}/v1/x", h.proxy))
+        .body(vec![0xffu8, 0x00])
+        .send()
+        .await
+        .unwrap();
+    let m = c
+        .get(format!("{}/_otv/metrics", h.proxy))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(m.contains("otv_requests_forwarded_total 1"), "{m}");
+    assert!(
+        m.contains("otv_requests_blocked_total{reason=\"non_text_body\"} 1"),
+        "{m}"
+    );
+    assert!(m.contains("otv_masked_total{kind=\"rrn\"} 1"), "{m}");
+    assert!(m.contains("otv_masked_total{kind=\"account\"} 1"), "{m}");
+    assert!(!m.contains("900101") && !m.contains("456789"));
 }
