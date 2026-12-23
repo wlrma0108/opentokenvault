@@ -24,6 +24,7 @@ pub mod encoded;
 pub mod mask;
 pub mod names;
 mod names_data;
+pub mod secrets;
 pub mod vault;
 
 pub use audit::{

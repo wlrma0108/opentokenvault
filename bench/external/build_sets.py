@@ -34,6 +34,10 @@ Sets written to out/<phase>/:
                 fields, tool-call arguments (JSON in a string, with ASCII
                 escapes) and Hangul split into jamo (macOS). Gold = the values
                 that must not appear in what leaves the proxy
+  secrets.jsonl credentials in a KLUE sentence: random strings generated from
+                every gitleaks rule that recognises a format (rules that need
+                the vendor's name nearby are left out), and Faker passwords
+                behind five common labels
   nsmc.jsonl    movie reviews with no labels: any numeric finding is a
                 false-positive candidate (reviewed by hand, see RESULTS.md)
 
@@ -44,9 +48,12 @@ import json
 import random
 import re
 import sys
+import tomllib
 import unicodedata
+import warnings
 from pathlib import Path
 
+import rstr
 from faker import Faker
 
 HERE = Path(__file__).resolve().parent
@@ -219,6 +226,63 @@ def build_forms(out, seed, per_form=500):
     return n
 
 
+PASSWORD_LABELS = {
+    "env": "DB_PASSWORD={}",
+    "yaml": "password: {}",
+    "json": '{{"password": "{}"}}',
+    "url": "postgres://app:{}@db.example.com/prod",
+    "korean": "비밀번호는 {} 입니다",
+}
+
+
+def gitleaks_formats():
+    """(rule id, pattern to generate from, compiled) for format-only rules."""
+    for rule in tomllib.loads((DATA / "gitleaks.toml").read_text(encoding="utf-8"))["rules"]:
+        pattern = rule.get("regex")
+        if not pattern or ("{0,50}?" in pattern and "(?:=|>" in pattern):
+            continue
+        plain = re.sub(r"\(\?-?i\)", "", pattern).replace("(?-i:", "(?:").replace("(?i:", "(?:")
+        plain = plain.replace(r"\z", "").replace("[[:alnum:]]", "[a-zA-Z0-9]")
+        yield rule["id"], plain, re.compile(plain, re.I if "(?i)" in pattern else 0)
+
+
+def build_secrets(out, klue, seed, per_rule=20, per_label=500):
+    rng = random.Random(f"secrets-{seed}")
+    fk = Faker("ko_KR")
+    fk.seed_instance(f"secrets-{seed}")
+    gen = rstr.Xeger(rng)
+    n = 0
+
+    def write(f, sub, shown, value):
+        nonlocal n
+        words = rng.choice(klue)[0].split(" ")
+        at = rng.randint(0, len(words))
+        before = "".join(w + " " for w in words[:at]) + shown[: shown.index(value)]
+        text = before + shown[shown.index(value) :] + "".join(" " + w for w in words[at:])
+        gold = [{"kind": "secret", "sub": sub, "start": len(before), "end": len(before) + len(value)}]
+        f.write(json.dumps({"id": f"sec{n}", "text": text, "gold": gold}, ensure_ascii=False) + "\n")
+        n += 1
+
+    with open(out / "secrets.jsonl", "w", encoding="utf-8") as f, warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # nested-set notices about their patterns
+        for rule, pattern, compiled in gitleaks_formats():
+            made = 0
+            for _ in range(per_rule * 10):
+                try:
+                    shown = gen.xeger(pattern)
+                except ValueError:  # one rule repeats more often than rstr allows
+                    break
+                m = compiled.search(shown)
+                if m and made < per_rule:
+                    write(f, rule, shown, next((g for g in m.groups() if g), m.group(0)))
+                    made += 1
+        for sub, label in PASSWORD_LABELS.items():
+            for _ in range(per_label):
+                value = fk.password(length=rng.randint(8, 16))
+                write(f, "password_" + sub, label.format(value), value)
+    return n
+
+
 def build(phase, per_kind=1000):
     klue_file, nsmc_file, seed = PHASES[phase]
     out = HERE / "out" / phase
@@ -251,6 +315,7 @@ def build(phase, per_kind=1000):
 
     n += build_ids(out, klue, seed)
     n += build_forms(out, seed)
+    n += build_secrets(out, klue, seed)
 
     with open(DATA / nsmc_file, encoding="utf-8") as src, open(out / "nsmc.jsonl", "w", encoding="utf-8") as f:
         next(src)

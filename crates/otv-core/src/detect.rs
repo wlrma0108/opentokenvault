@@ -11,6 +11,7 @@
 //! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
 //! | `Phone`       | mobile 01x, landline area codes, 070, 050x; landlines need separators |
 //! | `Address`     | 시군구 + 도로명/동 + 번호 required                                  |
+//! | `Secret`      | known token prefix, PEM or JWT frame, or a label (`password=`); see `secrets` module |
 //! | `Name`        | context only (label, honorific/title, age); see `names` module     |
 //! | `Email`       | RFC-lite local@domain.tld                                          |
 //!
@@ -68,6 +69,10 @@ pub enum PiiKind {
     /// a title or honorific after (`님`, `씨`, `고객`, `과장`), or an age in
     /// parentheses (`홍길동(45)`). See [`crate::names`].
     Name,
+    /// Credential: API key, access token, private key, password, PIN or
+    /// one-time code. Not personal data, but it opens the door to it.
+    /// See [`crate::secrets`].
+    Secret,
 }
 
 impl PiiKind {
@@ -84,14 +89,17 @@ impl PiiKind {
             PiiKind::AccountNumber => "ACCOUNT",
             PiiKind::Address => "ADDRESS",
             PiiKind::Name => "NAME",
+            PiiKind::Secret => "SECRET",
         }
     }
 
     /// All kinds in detection-priority order.
     ///
-    /// E-mail goes first: an address token such as `01012345678@x.kr` is
+    /// Secrets go first: a password in `postgres://app:pw@db.example.com` must
+    /// not become part of an e-mail address. E-mail goes next: an address token such as `01012345678@x.kr` is
     /// masked whole, instead of masking the digits and leaving `@x.kr`.
-    pub const ALL: [PiiKind; 10] = [
+    pub const ALL: [PiiKind; 11] = [
+        PiiKind::Secret,
         PiiKind::Email,
         PiiKind::Passport,
         PiiKind::Rrn,
@@ -167,6 +175,7 @@ pub struct Detector {
     license_region: Regex,
     address: Regex,
     names: crate::names::NameDetector,
+    secrets: crate::secrets::SecretDetector,
     /// Current calendar year: RRNs with a future birth date are rejected.
     this_year: u32,
 }
@@ -220,6 +229,7 @@ impl Detector {
             .expect("valid regex"),
             address: Regex::new(&address_pattern()).expect("valid regex"),
             names: crate::names::NameDetector::new(),
+            secrets: crate::secrets::SecretDetector::new(),
             this_year: current_year(),
         }
     }
@@ -264,13 +274,50 @@ impl Detector {
             || self.license_context.is_match(&label)
             || self.business_context.is_match(&label)
             || self.card_context.is_match(&label)
-            || self.names.is_label(&label))
+            || self.names.is_label(&label)
+            || self.secrets.is_label(&label))
         .then_some(label)
+    }
+
+    /// The whole value of a field such as `password`, if it is a secret.
+    fn secret_field(&self, label: &str, value: &str) -> Option<Finding> {
+        (self.secrets.is_label(label) && self.secrets.is_value(&normalize(value), true)).then_some(
+            Finding {
+                kind: PiiKind::Secret,
+                start: 0,
+                end: value.len(),
+            },
+        )
+    }
+
+    /// Secrets only, for a pass that runs before encoded content is decoded:
+    /// keys and tokens are base64 themselves.
+    pub(crate) fn scan_secrets(&self, label: Option<&str>, value: &str) -> Vec<Finding> {
+        if let Some(whole) = label.and_then(|l| self.secret_field(l, value)) {
+            return vec![whole];
+        }
+        let norm = Normalized::new(value);
+        let to_finding = |(start, end)| {
+            let (start, end) = norm.original_range(start, end);
+            Finding {
+                kind: PiiKind::Secret,
+                start,
+                end,
+            }
+        };
+        self.secrets
+            .find(&norm.text)
+            .into_iter()
+            .map(to_finding)
+            .collect()
     }
 
     /// Like [`Detector::scan`] for the value of a field with this
     /// [`Detector::field_label`].
     pub(crate) fn scan_field(&self, label: &str, value: &str) -> Vec<Finding> {
+        if let Some(secret) = self.secret_field(label, value) {
+            return vec![secret];
+        }
         let prefix = format!("{label}: \"");
         let mut found = self.scan(&format!("{prefix}{value}"));
         found.retain(|f| f.start >= prefix.len());
@@ -308,6 +355,7 @@ impl Detector {
         };
         for kind in PiiKind::ALL {
             let possible = match kind {
+                PiiKind::Secret => true,
                 PiiKind::Email => has_at,
                 PiiKind::Name => has_hangul,
                 _ => has_digit,
@@ -343,8 +391,29 @@ impl Detector {
                 self.scan_accounts(text, &chains, &mut accepted);
                 continue;
             }
-            if kind == PiiKind::Name {
-                for (start, end) in self.names.find(text) {
+            if kind == PiiKind::Email {
+                // between the secrets: `a@b.kr.ghp_…` is an address and a token
+                let taken: Vec<(usize, usize)> =
+                    accepted.0.values().map(|f| (f.start, f.end)).collect();
+                let mut from = 0;
+                for (start, end) in taken.into_iter().chain([(text.len(), text.len())]) {
+                    for m in self.email.find_iter(&text[from..start]) {
+                        accepted.push(Finding {
+                            kind,
+                            start: from + m.start(),
+                            end: from + m.end(),
+                        });
+                    }
+                    from = end;
+                }
+                continue;
+            }
+            if kind == PiiKind::Name || kind == PiiKind::Secret {
+                let found = match kind {
+                    PiiKind::Name => self.names.find(text),
+                    _ => self.secrets.find(text),
+                };
+                for (start, end) in found {
                     if !accepted.overlaps(start, end) {
                         accepted.push(Finding { kind, start, end });
                     }
@@ -355,9 +424,8 @@ impl Detector {
                 PiiKind::Rrn => unreachable!("handled by scan_rrns"),
                 PiiKind::CardNumber => unreachable!("handled by scan_cards"),
                 PiiKind::Phone => &self.phone,
-                PiiKind::Email => &self.email,
                 PiiKind::AccountNumber => unreachable!("handled by scan_accounts"),
-                PiiKind::Name => unreachable!("handled by names"),
+                PiiKind::Name | PiiKind::Secret | PiiKind::Email => unreachable!("handled above"),
                 PiiKind::Passport | PiiKind::DriverLicense | PiiKind::BusinessNumber => {
                     unreachable!("handled above")
                 }
@@ -369,7 +437,7 @@ impl Detector {
             let mut pos = 0;
             while let Some(m) = re.find_at(text, pos) {
                 let (start, end) = (m.start(), m.end());
-                let ok = (kind == PiiKind::Email || digit_boundaries(text, start, end))
+                let ok = digit_boundaries(text, start, end)
                     && (kind != PiiKind::Address || address_edges_ok(text, start, end))
                     && (kind != PiiKind::Phone
                         || phone_shape_ok(m.as_str()) && !chained(text, start, end))

@@ -36,6 +36,12 @@ for sub, c in ids["sub_recall"].items():
 fp = sum(c.get("fp", 0) for c in nsmc.values())
 if fp > 10:  # the 5 known hits are real e-mails / an address in reviews
     bad.append(f"nsmc findings {fp} > 10")
+subs = r["secrets/otv"]["sub_recall"]
+passwords = {k: c["hit"] / c["n"] for k, c in subs.items() if k.startswith("password_")}
+formats = [c["hit"] / c["n"] for k, c in subs.items() if k not in passwords]
+bad += [f"{k}: R={v:.3f} (floor 0.95)" for k, v in passwords.items() if v < 0.95]
+if sum(formats) / len(formats) < 0.84:
+    bad.append(f"secret formats: R={sum(formats) / len(formats):.3f} (floor 0.84)")
 # request bodies: share of values still readable in what leaves the proxy
 ceilings = {"name": 0.05, "card": 0.0, "business_number": 0.0}
 for form, kinds in r["forms/otv"].items():

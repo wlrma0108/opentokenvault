@@ -205,6 +205,9 @@ impl Masker {
         if !may_hold_encoded(text) {
             return Ok(self.mask_value(label, text, &mut ins.stats));
         }
+        // Keys and tokens are base64 themselves: take them out first, or a
+        // private key would count as an attachment.
+        let text = &self.mask_secrets(label, text, &mut ins.stats);
         // Pieces are either text still to be masked, or bytes to leave alone.
         let mut out = String::with_capacity(text.len());
         let mut pending = String::new();
@@ -645,5 +648,20 @@ mod tests {
         let (out, _) = doc(Value::Object(map), false).unwrap();
         assert_eq!(out.as_object().unwrap().len(), n);
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn secrets_are_masked_before_base64_is_judged() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n".repeat(26);
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----");
+        let v = json!({"messages": [{"content": format!("이 키 왜 안 되죠?\n{pem}\n감사")}],
+            "password": "hunter", "비밀번호": 8520, "note": "password"});
+        let (out, ins) = doc(v, false).unwrap();
+        assert_eq!(
+            out,
+            json!({"messages": [{"content": "이 키 왜 안 되죠?\n[REDACTED:SECRET]\n감사"}],
+                "password": "[REDACTED:SECRET]", "비밀번호": "[REDACTED:SECRET]", "note": "password"})
+        );
+        assert_eq!(ins.stats[&PiiKind::Secret], 3);
     }
 }

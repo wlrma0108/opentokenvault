@@ -402,3 +402,21 @@ async fn masking_a_large_body_does_not_hold_up_other_requests() {
     assert_eq!(status, 200);
     assert!(slowest < took / 3, "health check {slowest:?} of {took:?}");
 }
+
+/// Some providers take the API key as a query parameter: that is the
+/// caller's credential for the upstream. The same key anywhere else is a leak.
+#[tokio::test]
+async fn a_key_for_the_upstream_passes_only_in_its_own_parameter() {
+    let h = harness().await;
+    let key = format!("AIza{}", "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q");
+    let c = reqwest::Client::new();
+    let resp = c
+        .post(format!("{}/v1/x?key={key}&q={key}", h.proxy))
+        .body(format!("이 키로 해 줘: {key}"))
+        .send()
+        .await
+        .unwrap();
+    let all = resp.text().await.unwrap();
+    assert_eq!(all.matches(&key).count(), 1, "{all}");
+    assert!(all.contains(&format!("key={key}")), "{all}");
+}

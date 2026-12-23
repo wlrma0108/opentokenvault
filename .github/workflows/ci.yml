@@ -42,7 +42,7 @@ jobs:
       - name: Evaluate on blind set
         working-directory: bench/external
         run: |
-          pip install -q faker==40.69.0
+          pip install -q faker==40.69.0 rstr==4.0.1
           ./fetch.sh
           python build_sets.py blind2
           python evaluate.py blind2 --systems otv --label ci

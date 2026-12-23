@@ -191,6 +191,10 @@ const CREDENTIAL_HEADERS: [&str; 6] = [
     "x-goog-api-key",
 ];
 
+/// Query parameters that carry the caller's credential for the upstream, as
+/// the headers above do (`?key=AIza…` for Gemini).
+const CREDENTIAL_PARAMS: [&str; 5] = ["key", "api_key", "api-key", "apikey", "access_token"];
+
 /// Characters escaped when a masked value is written back into a path
 /// segment (RFC 3986 `pchar` minus what our markers need).
 const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
@@ -231,9 +235,25 @@ pub fn mask_query(
     query: &str,
     ins: &mut Inspection,
 ) -> Result<String, Uninspectable> {
+    mask_pairs(masker, query, &[], ins)
+}
+
+/// [`mask_query`] with `credentials`: names whose value passes if it is one
+/// credential and nothing else.
+fn mask_pairs(
+    masker: &Masker,
+    query: &str,
+    credentials: &[&str],
+    ins: &mut Inspection,
+) -> Result<String, Uninspectable> {
     let before = total(&ins.stats);
     let pairs = form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| Ok((masker.inspect_text(&k, ins)?, masker.inspect_text(&v, ins)?)))
+        .map(|(k, v)| {
+            if credentials.contains(&k.as_ref()) && masker.is_secret(&v) {
+                return Ok((k.into_owned(), v.into_owned()));
+            }
+            Ok((masker.inspect_text(&k, ins)?, masker.inspect_text(&v, ins)?))
+        })
         .collect::<Result<Vec<(String, String)>, Uninspectable>>()?;
     if total(&ins.stats) == before {
         return Ok(query.to_owned());
@@ -342,7 +362,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         )
     };
     let path_q = match parts.uri.query() {
-        Some(q) => match mask_query(&st.masker, q, &mut url_ins) {
+        Some(q) => match mask_pairs(&st.masker, q, &CREDENTIAL_PARAMS, &mut url_ins) {
             Ok(q) => format!("{path_only}?{q}"),
             Err(Uninspectable) => return refuse_attachment(),
         },

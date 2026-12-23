@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::detect::{Detector, PiiKind};
+use crate::detect::{Detector, Finding, PiiKind};
 use crate::vault::Vault;
 
 /// How a detected value is transformed.
@@ -130,6 +130,26 @@ impl Masker {
             Some(label) => self.detector.scan_field(label, text),
             None => self.detector.scan(text),
         };
+        self.replace_all(text, findings, stats)
+    }
+
+    /// Mask the credentials in `text` and nothing else.
+    pub(crate) fn mask_secrets(
+        &self,
+        label: Option<&str>,
+        text: &str,
+        stats: &mut MaskStats,
+    ) -> String {
+        self.replace_all(text, self.detector.scan_secrets(label, text), stats)
+    }
+
+    /// Is all of `text` one credential, and nothing else?
+    pub fn is_secret(&self, text: &str) -> bool {
+        matches!(self.detector.scan(text)[..], [f]
+            if f.kind == PiiKind::Secret && f.start == 0 && f.end == text.len())
+    }
+
+    fn replace_all(&self, text: &str, findings: Vec<Finding>, stats: &mut MaskStats) -> String {
         if findings.is_empty() {
             return text.to_owned();
         }
@@ -238,6 +258,7 @@ pub(crate) fn insert_unique(
 fn normalize(kind: PiiKind, raw: &str) -> String {
     match kind {
         PiiKind::Email => raw.to_ascii_lowercase(),
+        PiiKind::Secret => raw.to_owned(),
         PiiKind::Name | PiiKind::Address => raw.split_whitespace().collect::<Vec<_>>().join(" "),
         PiiKind::Passport => raw
             .chars()
@@ -252,7 +273,7 @@ fn partial(kind: PiiKind, raw: &str) -> String {
     match kind {
         // Unreachable through `Masker::new` (partial is rejected for unique
         // identifiers); kept total so the function stays safe if called directly.
-        PiiKind::Rrn | PiiKind::Passport | PiiKind::DriverLicense => {
+        PiiKind::Rrn | PiiKind::Passport | PiiKind::DriverLicense | PiiKind::Secret => {
             format!("[REDACTED:{}]", kind.label())
         }
         // 120-**-***** : tax office code only

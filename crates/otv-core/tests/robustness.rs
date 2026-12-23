@@ -2,8 +2,21 @@
 //! input, must report spans on UTF-8 boundaries, and masked output must not
 //! contain the digits of any identifier that was found.
 
+use std::sync::OnceLock;
+
 use otv_core::{Detector, MaskStats, Masker, Policy};
 use proptest::prelude::*;
+
+/// Compiling the rules takes longer than using them: share one instance.
+fn masker() -> &'static Masker {
+    static M: OnceLock<Masker> = OnceLock::new();
+    M.get_or_init(|| Masker::new(Policy::default(), None).unwrap())
+}
+
+fn detector() -> &'static Detector {
+    static D: OnceLock<Detector> = OnceLock::new();
+    D.get_or_init(Detector::new)
+}
 
 fn tricky_text() -> impl Strategy<Value = String> {
     // Mix of digits, separators, look-alikes, invisible chars, Hangul and emoji.
@@ -40,6 +53,17 @@ fn tricky_text() -> impl Strategy<Value = String> {
         "\u{1112}\u{1169}\u{11BC}",
         "\u{200E}",
         "1.",
+        "password=",
+        "비밀번호 ",
+        "Bearer ",
+        "ghp_",
+        "aB3dE6gH9jK2",
+        "://a:",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+        "\n",
+        "'",
+        "[",
         "여권",
         "면허",
         "사업자",
@@ -65,7 +89,7 @@ proptest! {
 
     #[test]
     fn scan_never_panics_and_spans_are_char_boundaries(text in tricky_text()) {
-        for f in Detector::new().scan(&text) {
+        for f in detector().scan(&text) {
             prop_assert!(f.start < f.end && f.end <= text.len());
             prop_assert!(text.is_char_boundary(f.start) && text.is_char_boundary(f.end));
         }
@@ -73,7 +97,7 @@ proptest! {
 
     #[test]
     fn masking_is_idempotent(text in tricky_text()) {
-        let m = Masker::new(Policy::default(), None).unwrap();
+        let m = masker();
         let once = m.mask_text(&text, &mut MaskStats::new());
         let mut st = MaskStats::new();
         let twice = m.mask_text(&once, &mut st);
@@ -83,7 +107,7 @@ proptest! {
 
     #[test]
     fn arbitrary_unicode_never_panics(text in "\\PC{0,200}") {
-        let m = Masker::new(Policy::default(), None).unwrap();
+        let m = masker();
         let _ = m.mask_text(&text, &mut MaskStats::new());
     }
 }
@@ -91,13 +115,14 @@ proptest! {
 /// Minimal failing inputs proptest found during review, kept as fixed cases.
 #[test]
 fn regressions_found_by_proptest() {
-    let m = Masker::new(Policy::default(), None).unwrap();
+    let m = masker();
     for text in [
         "계좌9001010900101\u{2013}+82+82+82+82900101010", // marker lent account context
         "계좌123456700\u{FF10}-041110주민411100\u{a0}900101900101", // window shifted after masking
         "\u{FF0D}0101234567-@x.kr",                       // phone inside an e-mail token
         "계좌900101900101+820104111010",                  // "+82" right after digits
         "계좌900101\u{2013}900101-01012345670",           // greedy account swallowed by phone
+        "password=@-----BEGIN PRIVATE KEY-----0",         // marker lent the rest a digit
         "010900101\u{FF10}-9001011234567-",               // greedy RRN candidate hid a real one
     ] {
         let once = m.mask_text(text, &mut MaskStats::new());

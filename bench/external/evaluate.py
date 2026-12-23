@@ -203,7 +203,7 @@ def main():
     ap.add_argument("--otv", default=str(HERE.parents[1] / "target/release/otv-scan"))
     ap.add_argument("--systems", default="otv,presidio,koreanpii")
     ap.add_argument("--label", default="run")
-    ap.add_argument("--sets", default="inject,ids,names,nsmc,forms")
+    ap.add_argument("--sets", default="inject,ids,names,nsmc,forms,secrets")
     a = ap.parse_args()
     d = HERE / "out" / a.phase
     results = {}
@@ -218,11 +218,12 @@ def main():
         cats = {
             "inject": ["rrn", "phone", "card", "email", "address"],
             "ids": IDS,
+            "secrets": ["secret"],
             "names": ["name"],
             # names are everywhere in movie reviews and NSMC has no labels for
             # them; name quality is measured on KLUE (which also contains
             # NSMC-sourced sentences, annotated)
-            "nsmc": ["rrn", "phone", "card", "email", "account", "address", *IDS],
+            "nsmc": ["rrn", "phone", "card", "email", "account", "address", "secret", *IDS],
         }[setname.split("_")[0]]
         for sysname in a.systems.split(","):
             if sysname == "otv":
@@ -244,6 +245,9 @@ def main():
                 n = v.get("tp", 0) + v.get("fn", 0)
                 lf = v.get("leakfree", 0) / n if n else float("nan")
                 print(f"  {k:8s} P={p:.4f} R={r:.4f} leak-free={lf:.4f} tp={v.get('tp',0)} fp={v.get('fp',0)} fn={v.get('fn',0)}")
+            if setname == "secrets":
+                missed = {k: f"{v['hit']}/{v['n']}" for k, v in s["sub_recall"].items() if v["hit"] < v["n"]}
+                print(f"  {len(s['sub_recall']) - len(missed)} of {len(s['sub_recall'])} kinds always found; others:", missed)
             if setname in ("inject", "ids"):
                 print("  sub-recall:", {k: round(v["hit"] / v["n"], 4) for k, v in s["sub_recall"].items()})
     out = d / f"results-{a.label}.json"

@@ -15,8 +15,9 @@ uninspected request parts), audit-log forgery that `verify-audit` does not
 catch, vault cryptography misuse, crashes or resource exhaustion reachable from
 a request.
 
-Known limitations (documented, not vulnerabilities): names and free-text
-addresses are not detected; response bodies are not inspected; the vault and
+Known limitations (documented, not vulnerabilities): names are only
+detected in a recognisable context, and addresses only in the 시군구 + 도로명/동 +
+번호 form; credentials without a known prefix or a label are not detected; response bodies are not inspected; the vault and
 its keys are in memory only; a 13–19 digit number that passes Luhn and an
 issuer prefix is treated as a card; bank account numbers are only detected next to a banking keyword; a driver's
 licence number without separators, a business number without separators, and

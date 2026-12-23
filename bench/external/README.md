@@ -13,6 +13,7 @@
 | [Faker](https://github.com/joke2k/faker) `ko_KR` | MIT | 주민번호·전화·카드·이메일·주소 값 |
 | [python-stdnum 2.2](https://github.com/arthurdejong/python-stdnum) 테스트 데이터 | LGPL-2.1+ | 온라인에 공개된 실제 사업자등록번호 목록 |
 | [Presidio 2.2.366](https://github.com/microsoft/presidio) 한국 인식기 | MIT | 여권·운전면허번호의 **형식** 정의(값은 Faker 난수) |
+| [gitleaks 8.30.0](https://github.com/gitleaks/gitleaks) 기본 규칙 | MIT | API 키·토큰의 **형식** 정의(값은 난수) |
 
 데이터는 저장소에 넣지 않고 `fetch.sh`가 받아서 SHA-256을 대조합니다.
 
