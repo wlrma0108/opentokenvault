@@ -108,6 +108,12 @@ fn check_listen(listen: SocketAddr, tls: bool, allow_plaintext: bool) -> Result<
     Ok(())
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Pdf {
+    Text,
+    Block,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the proxy.
@@ -132,10 +138,14 @@ enum Cmd {
         /// Upstream request timeout in seconds (LLM calls can be slow).
         #[arg(long, env = "OTV_TIMEOUT_SECS", default_value_t = 300)]
         timeout_secs: u64,
-        /// Forward images, PDFs and other binary attachments although their
+        /// Forward images and other attachments that are not text although their
         /// content cannot be inspected. Each one is counted in the audit log.
         #[arg(long, env = "OTV_ALLOW_BINARY_ATTACHMENTS")]
         allow_binary_attachments: bool,
+        /// What to do with PDF attachments: send their masked text in their
+        /// place, or refuse them.
+        #[arg(long, env = "OTV_PDF", value_enum, default_value = "text")]
+        pdf: Pdf,
         #[command(flatten)]
         tls: TlsArgs,
     },
@@ -153,6 +163,9 @@ enum Cmd {
         #[arg(long, env = "OTV_HEALTH_CA")]
         ca: Option<PathBuf>,
     },
+    /// Print the text of a PDF on stdin. Run by the proxy itself.
+    #[command(hide = true)]
+    ReadPdf,
     /// Mask stdin and print the result (counts go to stderr).
     Scan {
         #[command(flatten)]
@@ -277,6 +290,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match Cli::parse().cmd {
+        Cmd::ReadPdf => otv_proxy::pdf::read_stdin()?,
         Cmd::Serve {
             listen,
             upstream,
@@ -286,6 +300,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_body,
             timeout_secs,
             allow_binary_attachments,
+            pdf,
             tls,
         } => {
             let tls_config = match (&tls.tls_cert, &tls.tls_key) {
@@ -315,6 +330,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 mask_slots: otv_proxy::mask_slots(),
                 max_body,
                 allow_binary: allow_binary_attachments,
+                pdf_reader: match pdf {
+                    Pdf::Text => Some(otv_proxy::pdf::reader(std::env::current_exe()?)),
+                    Pdf::Block => None,
+                },
                 require_client_cert: tls.tls_client_ca.is_some(),
                 metrics: Default::default(),
             };

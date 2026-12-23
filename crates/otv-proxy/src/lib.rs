@@ -16,8 +16,8 @@
 //!
 //! Security posture (fail closed):
 //! * bodies that are not UTF-8 text are rejected (`415`) – they cannot be inspected;
-//! * attachments that do not decode to text (images, PDFs) are rejected (`415`)
-//!   unless `allow_binary` is set;
+//! * attachments that do not decode to text (images, scanned PDFs) are rejected (`415`)
+//!   unless `allow_binary` is set; PDFs with text leave as masked text ([`pdf`]);
 //! * header values that are not visible ASCII are rejected (`400`);
 //! * upstream redirects are never followed, so data cannot be bounced to
 //!   another host;
@@ -28,6 +28,7 @@
 
 mod answer;
 pub mod metrics;
+pub mod pdf;
 pub mod tls;
 
 use std::sync::Arc;
@@ -60,6 +61,9 @@ pub struct AppState {
     pub max_body: usize,
     /// Forward binary attachments (images, PDFs) without inspecting them.
     pub allow_binary: bool,
+    /// Reads PDF attachments so that their masked text is sent instead
+    /// ([`pdf::reader`]); `None` refuses them.
+    pub pdf_reader: Option<otv_core::PdfReader>,
     /// Refuse callers that did not present a client certificate (mTLS).
     pub require_client_cert: bool,
     /// Counters exposed at `/_otv/metrics`.
@@ -349,7 +353,11 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let caller = caller(&req).map(|c| c.to_json());
 
     let (parts, body) = req.into_parts();
-    let inspection = || Inspection::new(st.allow_binary);
+    let inspection = || {
+        let mut ins = Inspection::new(st.allow_binary);
+        ins.pdf_reader = st.pdf_reader.clone();
+        ins
+    };
     let mut url_ins = inspection();
     let path_only = mask_path(&st.masker, parts.uri.path(), &mut url_ins.stats);
     let refuse_attachment = || {
@@ -475,7 +483,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "bytes_in": bytes_in,
         "bytes_out": out_body.len(),
         "masked": {"body": ins.stats, "url": url_ins.stats, "headers": header_stats},
-        "encoded": {"decoded": ins.decoded + url_ins.decoded, "uninspected": ins.opaque + url_ins.opaque},
+        "encoded": {"decoded": ins.decoded + url_ins.decoded, "pdf_as_text": ins.pdfs, "uninspected": ins.opaque + url_ins.opaque},
         "restorable": markers.as_ref().map_or(0, Markers::len),
         "policy": st.masker.policy(),
     });

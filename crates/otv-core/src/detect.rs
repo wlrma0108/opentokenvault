@@ -36,6 +36,7 @@
 //! prevents e.g. a 13-digit window inside a 20-digit reference number from
 //! being reported.
 
+use crate::table;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -332,7 +333,29 @@ impl Detector {
     ///
     /// When two candidates overlap, the higher-priority kind wins
     /// (the order of [`PiiKind::ALL`]).
-    pub fn scan(&self, original: &str) -> Vec<Finding> {
+    ///
+    /// In a table (cells separated by tabs, commas or `|`) the header of a
+    /// column counts as context for every cell below it.
+    pub fn scan(&self, text: &str) -> Vec<Finding> {
+        let mut found = self.scan_running_text(text);
+        for table in table::tables(text, |cell| self.field_label(cell)) {
+            // "계좌번호" next to "고객명" is a header, not a customer
+            found.retain(|f| f.kind != PiiKind::Name || !table.header.contains(&f.start));
+            for (label, cell) in table.cells {
+                for mut f in self.scan_field(&label, &text[cell.clone()]) {
+                    f.start += cell.start;
+                    f.end += cell.start;
+                    let at = found.partition_point(|g| g.end <= f.start);
+                    if found.get(at).is_none_or(|g| g.start >= f.end) {
+                        found.insert(at, f);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn scan_running_text(&self, original: &str) -> Vec<Finding> {
         let norm = Normalized::new(original);
         let text: &str = &norm.text;
         let mut accepted = Accepted::default();
@@ -1479,6 +1502,32 @@ mod tests {
         ] {
             assert!(kinds(text).is_empty(), "{text:?} -> {:?}", kinds(text));
         }
+    }
+
+    #[test]
+    fn column_headers_are_context_for_the_cells_below() {
+        for sep in ["\t", ",", " | ", "|"] {
+            let rows = [
+                ["고객명", "계좌번호", "비고"],
+                ["김민수", "110-234-567890", "정상"],
+                ["남궁민수", "333120456789", "\"연체, 2회\""],
+                ["Kim", "", "110-234-567890"],
+            ];
+            let text = rows.map(|r| r.join(sep)).join("\n") + "\n\n1, 333120456789, 1";
+            let found: Vec<&str> = Detector::new()
+                .scan(&text)
+                .iter()
+                .map(|f| &text[f.start..f.end])
+                .collect();
+            assert_eq!(
+                found,
+                ["김민수", "110-234-567890", "남궁민수", "333120456789"],
+                "{sep:?}"
+            );
+        }
+        // a sentence is not a header
+        let text = "이름, 계좌번호 순서로 적어 주세요\n네, 내일 드릴게요";
+        assert_eq!(kinds(text), vec![]);
     }
 
     #[test]

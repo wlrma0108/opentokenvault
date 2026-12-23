@@ -50,8 +50,6 @@ ceilings = {"name": 0.05, "card": 0.0, "business_number": 0.0}
 for form, kinds in r["forms/otv"].items():
     for k, c in kinds.items():
         ceiling = ceilings.get(k, 0.0)
-        if form == "spreadsheet":  # no field name next to the value
-            ceiling = {"name": 0.25, "card": 0.12, "business_number": 0.05}.get(k, 0.0)
         if c["leaked"] / c["n"] > ceiling:
             bad.append(f"{form} {k}: leaked {c['leaked'] / c['n']:.3f} (ceiling {ceiling})")
 print("\n".join(bad) or "external floors OK")

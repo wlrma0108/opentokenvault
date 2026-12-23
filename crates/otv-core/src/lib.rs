@@ -26,11 +26,12 @@ pub mod names;
 mod names_data;
 pub mod restore;
 pub mod secrets;
+mod table;
 
 pub use audit::{
     verify_with, verify_with_anchor, AuditError, AuditLog, AuditSigner, AuditVerifier, VerifyReport,
 };
 pub use detect::{Detector, Finding, PiiKind};
-pub use encoded::{Inspection, Uninspectable};
+pub use encoded::{Inspection, PdfReader, Uninspectable};
 pub use mask::{MaskMode, MaskStats, Masker, Policy, PolicyError};
 pub use restore::{Markers, SseRestorer};

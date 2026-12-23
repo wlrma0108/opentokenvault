@@ -30,7 +30,8 @@ Sets written to out/<phase>/:
                 recognizers document; business numbers are the ones published
                 online that python-stdnum lists as test data
   forms.jsonl   request bodies that carry the same third-party values the way
-                applications send them: a row pasted from a spreadsheet, JSON
+                applications send them: a row pasted from a spreadsheet, CSV or
+                Markdown, JSON
                 fields, tool-call arguments (JSON in a string, with ASCII
                 escapes) and Hangul split into jamo (macOS). Gold = the values
                 that must not appear in what leaves the proxy
@@ -213,6 +214,8 @@ def build_forms(out, seed, per_form=500):
         "json_english": lambda ko, en: {"records": [en]},
         "tool_call": tool_call,
         "split_jamo": lambda ko, en: chat(unicodedata.normalize("NFD", "\n".join(f"{k}: {v}" for k, v in ko.items()))),
+        "csv": lambda ko, en: chat(",".join(ko) + "\n" + ",".join(ko.values())),
+        "markdown": lambda ko, en: chat("|" + "|".join(ko) + "|\n" + "|---" * len(ko) + "|\n|" + "|".join(ko.values()) + "|"),
     }
     n = 0
     with open(out / "forms.jsonl", "w", encoding="utf-8") as f:

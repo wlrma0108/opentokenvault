@@ -56,6 +56,9 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
         mask_slots: otv_proxy::mask_slots(),
         max_body,
         allow_binary: false,
+        pdf_reader: Some(otv_proxy::pdf::reader(
+            env!("CARGO_BIN_EXE_otv-proxy").into(),
+        )),
         require_client_cert: false,
         metrics: Default::default(),
     };
@@ -124,7 +127,7 @@ async fn plain_text_bodies_are_masked() {
         .await
         .unwrap();
     let echoed: Value = resp.json().await.unwrap();
-    assert_eq!(echoed["body"], "name,rrn\n홍길동,[REDACTED:RRN]\n");
+    assert_eq!(echoed["body"], "name,rrn\n[REDACTED:NAME],[REDACTED:RRN]\n");
 }
 
 #[tokio::test]
@@ -511,4 +514,44 @@ async fn originals_live_for_one_request_only() {
 /// Length of what arrived, then what arrived.
 async fn echo_text(body: String) -> String {
     format!("{}:{body}", body.len())
+}
+
+/// Files made with ReportLab; the Korean font is not embedded, so character
+/// widths are estimates and the cells of a table touch.
+#[tokio::test]
+async fn pdf_attachments_leave_as_masked_text() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let h = harness_with(1 << 20).await;
+    let client = reqwest::Client::new();
+    let send = |pdf: &[u8]| {
+        let source = json!({"type": "base64", "media_type": "application/pdf", "data": STANDARD.encode(pdf)});
+        client
+            .post(format!("{}/v1/messages", h.proxy))
+            .json(&json!({"messages": [{"role": "user", "content":
+                [{"type": "document", "source": source}]}]}))
+            .send()
+    };
+    let resp = send(include_bytes!("pdf/table.pdf")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let echoed: Value = resp.json().await.unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    let source = &sent["messages"][0]["content"][0]["source"];
+    assert_eq!(source["type"], "text");
+    let text = source["data"].as_str().unwrap();
+    assert!(text.contains("고객명"), "{text}");
+    for secret in ["1234567", "2345678", "567890", "5432", "3333", "6666"] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+
+    let resp = send(include_bytes!("pdf/form.pdf")).await.unwrap();
+    let echoed = resp.text().await.unwrap();
+    assert!(echoed.contains("ssn: [REDACTED:RRN]"), "{echoed}");
+    assert!(echoed.contains("hidden [REDACTED:PHONE]"), "{echoed}");
+
+    let broken = b"%PDF-1.7 not really a PDF".as_slice();
+    for unreadable in [include_bytes!("pdf/password.pdf").as_slice(), broken] {
+        assert_eq!(send(unreadable).await.unwrap().status(), 415);
+    }
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(log.contains(r#""pdf_as_text":1"#), "{log}");
 }

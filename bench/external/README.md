@@ -14,8 +14,9 @@
 | [python-stdnum 2.2](https://github.com/arthurdejong/python-stdnum) 테스트 데이터 | LGPL-2.1+ | 온라인에 공개된 실제 사업자등록번호 목록 |
 | [Presidio 2.2.366](https://github.com/microsoft/presidio) 한국 인식기 | MIT | 여권·운전면허번호의 **형식** 정의(값은 Faker 난수) |
 | [gitleaks 8.30.0](https://github.com/gitleaks/gitleaks) 기본 규칙 | MIT | API 키·토큰의 **형식** 정의(값은 난수) |
+| [pdf.js 5.4.296](https://github.com/mozilla/pdf.js) 시험용 PDF | Apache-2.0(파일마다 다름) | PDF 글자 읽기와 깨진 파일 견디기 |
 
-데이터는 저장소에 넣지 않고 `fetch.sh`가 받아서 SHA-256을 대조합니다.
+데이터는 저장소에 넣지 않고 `fetch.sh`가 받아서 SHA-256을 대조합니다(PDF는 `compare_pdf.py`가 태그 고정으로 받고 대조는 하지 않습니다).
 
 ## 실행
 
@@ -29,6 +30,7 @@ $ python evaluate.py blind2 --label after      # OTV + Presidio + korean-pii
 $ python evaluate.py blind2 --systems otv      # OTV만 (Faker만 있으면 됨)
 $ python evaluate.py blind2 --sets forms       # 요청 본문 형태별 유출률(OTV만)
 $ python name_breakdown.py blind2              # 이름 모양별 재현율
+$ python compare_pdf.py                        # 공개 PDF를 pdftotext와 비교
 ```
 
 `otv-scan`은 JSON Lines를 읽어 탐지 결과를 문자 단위 위치로 돌려주는 작은 바이너리입니다.

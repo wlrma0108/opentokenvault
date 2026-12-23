@@ -86,6 +86,7 @@ async fn harness(mutual: bool) -> Harness {
         mask_slots: otv_proxy::mask_slots(),
         max_body: 64 * 1024,
         allow_binary: false,
+        pdf_reader: None,
         require_client_cert: mutual,
         metrics: Default::default(),
     };

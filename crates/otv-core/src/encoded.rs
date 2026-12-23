@@ -13,9 +13,13 @@
 //! * Values the model provider issued itself and wants back unchanged
 //!   (`signature`, `encrypted_content`, …) are passed through and counted.
 //!
+//! * PDF attachments in a known field are replaced by their text, which is then
+//!   masked, if the caller supplied a [`PdfReader`]. The file itself never
+//!   leaves: what was inspected and what is sent are the same characters.
+//!
 //! Not covered: hex or other encodings, and text inside images.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -46,10 +50,29 @@ const LENIENT: GeneralPurpose = GeneralPurpose::new(
 #[error("content contains an encoded attachment that cannot be inspected")]
 pub struct Uninspectable;
 
+/// Reads the text of a PDF; `None` if it has none that can be read.
+#[derive(Clone)]
+pub struct PdfReader(Arc<ReadPdf>);
+
+type ReadPdf = dyn Fn(&[u8]) -> Option<String> + Send + Sync;
+
+impl PdfReader {
+    /// Wrap a function that turns the bytes of a PDF into its text.
+    pub fn new(read: impl Fn(&[u8]) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+}
+
+impl std::fmt::Debug for PdfReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PdfReader")
+    }
+}
+
 /// Options and running totals for one inspected request.
 #[derive(Debug, Default)]
 pub struct Inspection {
-    /// Let binary attachments (images, PDFs) through uninspected. Off by default.
+    /// Let binary attachments (images, unread PDFs) through uninspected. Off by default.
     pub allow_binary: bool,
     /// Masked identifiers, including those found in decoded content.
     pub stats: MaskStats,
@@ -60,6 +83,10 @@ pub struct Inspection {
     /// Set to number the markers of kinds in restore mode; `None` where no
     /// answer will be restored.
     pub markers: Option<Markers>,
+    /// Set to replace PDF attachments by their text instead of refusing them.
+    pub pdf_reader: Option<PdfReader>,
+    /// PDF attachments replaced by their text.
+    pub pdfs: usize,
     depth: usize,
 }
 
@@ -99,6 +126,86 @@ fn slot(map: &Map<String, Value>, key: &str) -> Slot {
         "file_data" | "b64_json" => Slot::Attachment,
         _ => Slot::Plain,
     }
+}
+
+/// The PDF in `value`, if it is the base64 of one (or a `data:` URL).
+fn pdf_bytes(value: Option<&Value>) -> Option<Vec<u8>> {
+    let s = value?.as_str()?;
+    let payload = match s.get(..5) {
+        Some(p) if p.eq_ignore_ascii_case("data:") => s.split_once(',')?.1,
+        _ => s,
+    };
+    // "%PDF" in base64, so that other attachments are not decoded twice
+    let bytes = payload
+        .trim_start()
+        .starts_with("JVBER")
+        .then(|| decode(payload))??;
+    bytes.starts_with(b"%PDF-").then_some(bytes)
+}
+
+fn pdf_as_text(name: Option<&Value>, text: &str) -> String {
+    let name = name
+        .and_then(Value::as_str)
+        .map(|n| format!(" {n}"))
+        .unwrap_or_default();
+    format!("[PDF attachment{name}: text only, pictures and annotations left out]\n{text}")
+}
+
+/// Replace a PDF attachment by its text, in the form the same API takes text.
+/// Leaves `map` alone if it is none, or if no text can be read from it.
+fn pdf_to_text(map: &mut Map<String, Value>, read: &PdfReader) -> bool {
+    let ty = map.get("type").and_then(Value::as_str);
+    let text_of = |v| pdf_bytes(v).and_then(|b| (read.0)(&b));
+    match ty {
+        // Anthropic: the `source` of a document block
+        Some("base64") => {
+            let Some(text) = text_of(map.get("data")) else {
+                return false;
+            };
+            map.insert("type".into(), "text".into());
+            map.insert("media_type".into(), "text/plain".into());
+            map.insert("data".into(), pdf_as_text(None, &text).into());
+        }
+        // OpenAI chat completions
+        Some("file") => {
+            let Some(file) = map.get("file").and_then(Value::as_object) else {
+                return false;
+            };
+            let Some(text) = text_of(file.get("file_data")) else {
+                return false;
+            };
+            let text = pdf_as_text(file.get("filename"), &text);
+            map.shift_remove("file");
+            map.insert("type".into(), "text".into());
+            map.insert("text".into(), text.into());
+        }
+        // OpenAI responses
+        Some("input_file") => {
+            let Some(text) = text_of(map.get("file_data")) else {
+                return false;
+            };
+            let text = pdf_as_text(map.get("filename"), &text);
+            map.shift_remove("file_data");
+            map.shift_remove("filename");
+            map.insert("type".into(), "input_text".into());
+            map.insert("text".into(), text.into());
+        }
+        // Gemini
+        _ => {
+            let Some(key) = ["inline_data", "inlineData"]
+                .into_iter()
+                .find(|k| map.contains_key(*k))
+            else {
+                return false;
+            };
+            let Some(text) = text_of(map[key].get("data")) else {
+                return false;
+            };
+            map.shift_remove(key);
+            map.insert("text".into(), pdf_as_text(None, &text).into());
+        }
+    }
+    true
 }
 
 fn data_url() -> &'static Regex {
@@ -276,6 +383,9 @@ impl Masker {
                 }
             }
             Value::Object(map) => {
+                if ins.pdf_reader.as_ref().is_some_and(|r| pdf_to_text(map, r)) {
+                    ins.pdfs += 1;
+                }
                 let slots: Vec<Slot> = map.keys().map(|k| slot(map, k)).collect();
                 let old = std::mem::take(map);
                 let mut taken = crate::mask::KeyCounter::new();
@@ -696,5 +806,48 @@ mod tests {
             m.mask_text("고객 홍길동", &mut MaskStats::new()),
             "고객 [REDACTED:NAME]"
         );
+    }
+
+    #[test]
+    fn pdf_attachments_become_masked_text() {
+        let pdf = b64("%PDF-1.7 a scan of nothing");
+        let url = format!("data:application/pdf;base64,{pdf}");
+        let run = |v: Value, text: Option<&'static str>| {
+            let (mut v, mut ins) = (v, Inspection::new(false));
+            ins.pdf_reader = Some(PdfReader::new(move |b| {
+                assert!(b.starts_with(b"%PDF-1.7"));
+                text.map(str::to_owned)
+            }));
+            let m = Masker::new(Policy::default()).unwrap();
+            m.inspect_json(&mut v, &mut ins).map(|()| (v, ins))
+        };
+        let note = "text only, pictures and annotations left out]\n주민번호 [REDACTED:RRN]";
+        for (sent, expected) in [
+            (
+                json!({"type": "document", "title": "a", "source":
+                    {"type": "base64", "media_type": "application/pdf", "data": pdf}}),
+                json!({"type": "document", "title": "a", "source":
+                    {"type": "text", "media_type": "text/plain", "data": format!("[PDF attachment: {note}")}}),
+            ),
+            (
+                json!({"type": "file", "file": {"filename": "010-1234-5678.pdf", "file_data": url}}),
+                json!({"type": "text", "text": format!("[PDF attachment [REDACTED:PHONE].pdf: {note}")}),
+            ),
+            (
+                json!({"type": "input_file", "filename": "b.pdf", "file_data": url}),
+                json!({"type": "input_text", "text": format!("[PDF attachment b.pdf: {note}")}),
+            ),
+            (
+                json!({"inlineData": {"mimeType": "application/pdf", "data": pdf}}),
+                json!({"text": format!("[PDF attachment: {note}")}),
+            ),
+        ] {
+            let (v, ins) = run(sent.clone(), Some("주민번호 900101-1234567")).unwrap();
+            assert_eq!(v, expected);
+            assert_eq!((ins.pdfs, ins.stats[&PiiKind::Rrn]), (1, 1));
+            // no text to read, and no reader: refused like any other binary
+            assert!(run(sent.clone(), None).is_err());
+            assert!(doc(sent, false).is_err());
+        }
     }
 }
