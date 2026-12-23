@@ -2,11 +2,12 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use otv_core::vault::Kek;
 use otv_core::{audit, MaskMode, MaskStats, Masker, Policy, Vault};
-use otv_proxy::{router, AppState};
+use otv_proxy::{router, upstream_client, AppState};
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +37,27 @@ impl From<Mode> for MaskMode {
     }
 }
 
+#[derive(clap::Args)]
+struct PolicyArgs {
+    /// Masking mode for every kind (ignored when --policy is given).
+    #[arg(long, env = "OTV_MODE", value_enum, default_value = "redact")]
+    mode: Mode,
+    /// JSON policy file with per-kind modes, e.g.
+    /// {"default":"redact","overrides":{"card_number":"partial"}}
+    #[arg(long, env = "OTV_POLICY")]
+    policy: Option<PathBuf>,
+}
+
+impl PolicyArgs {
+    fn load(&self) -> Result<Policy, Box<dyn std::error::Error>> {
+        Ok(match &self.policy {
+            Some(p) => serde_json::from_slice(&std::fs::read(p)?)
+                .map_err(|e| format!("invalid policy file {}: {e}", p.display()))?,
+            None => Policy::uniform(self.mode.into()),
+        })
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the proxy.
@@ -49,21 +71,33 @@ enum Cmd {
         /// Audit log path (JSON Lines, hash-chained).
         #[arg(long, env = "OTV_AUDIT_LOG", default_value = "otv-audit.jsonl")]
         audit_log: PathBuf,
-        /// Masking mode for all kinds. `tokenize` sends reversible tokens
-        /// outside and needs a policy/legal review.
-        #[arg(long, env = "OTV_MODE", value_enum, default_value = "redact")]
-        mode: Mode,
+        #[command(flatten)]
+        policy: PolicyArgs,
         /// Max request body in bytes.
         #[arg(long, env = "OTV_MAX_BODY", default_value_t = 4 * 1024 * 1024)]
         max_body: usize,
+        /// Upstream request timeout in seconds (LLM calls can be slow).
+        #[arg(long, env = "OTV_TIMEOUT_SECS", default_value_t = 300)]
+        timeout_secs: u64,
     },
     /// Mask stdin and print the result (counts go to stderr).
     Scan {
-        #[arg(long, value_enum, default_value = "redact")]
-        mode: Mode,
+        #[command(flatten)]
+        policy: PolicyArgs,
     },
     /// Verify an audit log's hash chain and print its head hash.
-    VerifyAudit { path: PathBuf },
+    VerifyAudit {
+        path: PathBuf,
+        /// A head hash recorded earlier. Fails if that entry is no longer in
+        /// the chain (tail truncation or full rewrite).
+        #[arg(long)]
+        anchor: Option<String>,
+    },
+    /// Demo upstream that echoes what it receives (for local demos only).
+    EchoUpstream {
+        #[arg(long, default_value = "127.0.0.1:9999")]
+        listen: SocketAddr,
+    },
 }
 
 fn demo_vault() -> Arc<Vault> {
@@ -73,14 +107,43 @@ fn demo_vault() -> Arc<Vault> {
     Arc::new(Vault::new(Kek::generate(), idx))
 }
 
-fn masker(mode: Mode) -> Masker {
-    let vault = matches!(mode, Mode::Tokenize).then(demo_vault);
-    Masker::new(Policy::uniform(mode.into()), vault).expect("vault present when tokenizing")
+fn masker(policy: Policy) -> Result<Masker, Box<dyn std::error::Error>> {
+    let tokenizes = policy.default == MaskMode::Tokenize
+        || policy.overrides.values().any(|m| *m == MaskMode::Tokenize);
+    if tokenizes {
+        tracing::warn!(
+            "tokenize mode: reversible tokens will leave the network; ensure policy approval"
+        );
+    }
+    Ok(Masker::new(policy, tokenizes.then(demo_vault))?)
+}
+
+async fn echo(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::Json<serde_json::Value> {
+    let hdrs: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("x-"))
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").into()))
+        .collect();
+    axum::Json(serde_json::json!({
+        "upstream_received": {
+            "method": method.as_str(),
+            "uri": uri.to_string(),
+            "x_headers": hdrs,
+            "body": String::from_utf8_lossy(&body),
+        }
+    }))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Logs go to stderr so `scan` output on stdout stays clean.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -91,17 +154,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             listen,
             upstream,
             audit_log,
-            mode,
+            policy,
             max_body,
+            timeout_secs,
         } => {
-            if matches!(mode, Mode::Tokenize) {
-                tracing::warn!("tokenize mode: reversible tokens will leave the network; ensure policy approval");
-            }
             let audit = Arc::new(otv_core::AuditLog::open(&audit_log)?);
             let state = AppState {
-                client: reqwest::Client::builder().build()?,
+                client: upstream_client(Duration::from_secs(timeout_secs))?,
                 upstream: upstream.trim_end_matches('/').to_owned(),
-                masker: Arc::new(masker(mode)),
+                masker: Arc::new(masker(policy.load()?)?),
                 audit: audit.clone(),
                 max_body,
             };
@@ -113,20 +174,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .await?;
         }
-        Cmd::Scan { mode } => {
+        Cmd::Scan { policy } => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let mut stats = MaskStats::new();
-            print!("{}", masker(mode).mask_text(&input, &mut stats));
+            print!("{}", masker(policy.load()?)?.mask_text(&input, &mut stats));
             eprintln!("masked: {}", serde_json::to_string(&stats)?);
         }
-        Cmd::VerifyAudit { path } => match audit::verify(&path) {
-            Ok(r) => println!("OK entries={} head={}", r.entries, r.head_hash),
-            Err(e) => {
-                eprintln!("TAMPERED: {e}");
-                std::process::exit(2);
+        Cmd::VerifyAudit { path, anchor } => {
+            let res = match &anchor {
+                Some(a) => audit::verify_with_anchor(&path, a),
+                None => audit::verify(&path),
+            };
+            match res {
+                Ok(r) => println!("OK entries={} head={}", r.entries, r.head_hash),
+                Err(e) => {
+                    eprintln!("TAMPERED: {e}");
+                    std::process::exit(2);
+                }
             }
-        },
+        }
+        Cmd::EchoUpstream { listen } => {
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            tracing::info!(%listen, "echo upstream listening (demo only)");
+            axum::serve(listener, axum::Router::new().fallback(echo)).await?;
+        }
     }
     Ok(())
 }
