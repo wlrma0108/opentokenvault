@@ -192,8 +192,18 @@ impl Masker {
     /// Like [`Masker::mask_text`], and also looks inside base64 runs and
     /// `data:` URLs. Fails if part of the text cannot be inspected.
     pub fn inspect_text(&self, text: &str, ins: &mut Inspection) -> Result<String, Uninspectable> {
+        self.inspect_labelled(None, text, ins)
+    }
+
+    /// [`Masker::inspect_text`] for the value of the field named `label`.
+    fn inspect_labelled(
+        &self,
+        label: Option<&str>,
+        text: &str,
+        ins: &mut Inspection,
+    ) -> Result<String, Uninspectable> {
         if !may_hold_encoded(text) {
-            return Ok(self.mask_text(text, &mut ins.stats));
+            return Ok(self.mask_value(label, text, &mut ins.stats));
         }
         // Pieces are either text still to be masked, or bytes to leave alone.
         let mut out = String::with_capacity(text.len());
@@ -230,7 +240,7 @@ impl Masker {
             }
         }
         self.inspect_runs(&text[last..], &mut pending, &mut out, ins)?;
-        out.push_str(&self.mask_text(&pending, &mut ins.stats));
+        out.push_str(&self.mask_value(label, &pending, &mut ins.stats));
         Ok(out)
     }
 
@@ -241,33 +251,35 @@ impl Masker {
         value: &mut Value,
         ins: &mut Inspection,
     ) -> Result<(), Uninspectable> {
-        self.inspect_value(value, Slot::Plain, ins)
+        self.inspect_value(value, Slot::Plain, None, ins)
     }
 
     fn inspect_value(
         &self,
         value: &mut Value,
         at: Slot,
+        label: Option<&str>,
         ins: &mut Inspection,
     ) -> Result<(), Uninspectable> {
         match value {
-            Value::String(s) => *s = self.inspect_string(s, at, ins)?,
+            Value::String(s) => *s = self.inspect_string(s, at, label, ins)?,
             Value::Array(items) => {
                 for v in items {
-                    self.inspect_value(v, Slot::Plain, ins)?;
+                    self.inspect_value(v, Slot::Plain, label, ins)?;
                 }
             }
             Value::Object(map) => {
                 let slots: Vec<Slot> = map.keys().map(|k| slot(map, k)).collect();
                 let old = std::mem::take(map);
+                let mut taken = crate::mask::KeyCounter::new();
                 for ((k, mut v), at) in old.into_iter().zip(slots) {
-                    self.inspect_value(&mut v, at, ins)?;
+                    self.inspect_value(&mut v, at, self.field_label(&k).as_deref(), ins)?;
                     let key = self.inspect_text(&k, ins)?;
-                    crate::mask::insert_unique(map, key, v);
+                    crate::mask::insert_unique(map, &mut taken, key, v);
                 }
             }
             Value::Number(_) | Value::Null | Value::Bool(_) => {
-                self.mask_json(value, &mut ins.stats)
+                self.mask_json_field(label, value, &mut ins.stats)
             }
         }
         Ok(())
@@ -277,6 +289,7 @@ impl Masker {
         &self,
         s: &str,
         at: Slot,
+        label: Option<&str>,
         ins: &mut Inspection,
     ) -> Result<String, Uninspectable> {
         let is_data_url = s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
@@ -305,7 +318,7 @@ impl Masker {
                 }
                 _ => self.inspect_text(s, ins),
             },
-            _ => self.inspect_text(s, ins),
+            _ => self.inspect_labelled(label, s, ins),
         }
     }
 
@@ -576,5 +589,57 @@ mod tests {
         let mut png = PNG.to_vec();
         png.extend(noise(600));
         assert!(doc(json!({"signature": b64(png)}), false).is_err());
+    }
+
+    #[test]
+    fn field_names_give_context_to_their_values() {
+        for (key, value) in [
+            ("name", json!("홍길동")),
+            ("customerName", json!("홍길동")),
+            ("고객명", json!("홍길동")),
+            ("names", json!(["홍길동", "김민지"])),
+            ("계좌번호", json!("110-123-456789")),
+            ("계좌번호", json!(110123456789u64)),
+            ("bankAccount", json!("110-123-456789")),
+            ("운전면허번호", json!("112012345601")),
+            ("driver_license", json!("112012345601")),
+            ("사업자등록번호", json!("1208157465")),
+            ("bizNo", json!("1208157465")),
+            ("passport_no", json!("D12345678")),
+        ] {
+            let (out, ins) = doc(json!({ key: value.clone() }), false).unwrap();
+            let masked = out[key].to_string();
+            let n = value.as_array().map_or(1, Vec::len);
+            assert_eq!(ins.stats.values().sum::<usize>(), n, "{key}: {out}");
+            assert_eq!(masked.matches("[REDACTED:").count(), n, "{key}: {out}");
+        }
+    }
+
+    #[test]
+    fn field_names_do_not_mask_ordinary_values() {
+        let v = json!({
+            "name": "신용조회",
+            "tool_name": "get_weather",
+            "function": {"name": "이자율계산", "description": "계좌 안내"},
+            "account": {"id": 12, "type": "예금"},
+            "license": "Apache-2.0",
+            "model": "any-llm-2026-12-23",
+            "max_tokens": 1024
+        });
+        let (out, ins) = doc(v.clone(), false).unwrap();
+        assert_eq!(out, v);
+        assert!(ins.stats.is_empty());
+    }
+
+    #[test]
+    fn colliding_keys_are_numbered_in_linear_time() {
+        let map: Map<String, Value> = (0..10_000)
+            .map(|i| (format!("010-{:04}-{i:04}", 2000 + i % 7), json!(i)))
+            .collect();
+        let n = map.len();
+        let started = std::time::Instant::now();
+        let (out, _) = doc(Value::Object(map), false).unwrap();
+        assert_eq!(out.as_object().unwrap().len(), n);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }

@@ -27,6 +27,9 @@
 //! so masking also removes the invisible characters inside a match. An LLM
 //! reads `900101–1234567` exactly like `900101-1234567`; so must we.
 //!
+//! Hangul split into jamo is joined, and JSON string escapes (`\ud64d`) are
+//! read, because tool call arguments and JSONL carry JSON as text.
+//!
 //! The Rust `regex` crate has no look-around, so digit boundaries are
 //! enforced manually: a match that touches another digit is rejected, which
 //! prevents e.g. a 13-digit window inside a 20-digit reference number from
@@ -122,6 +125,33 @@ pub struct Finding {
     pub end: usize,
 }
 
+/// Findings so far, never overlapping, ordered by start. Every candidate is
+/// checked against them, so the check must not grow with their number.
+#[derive(Default)]
+struct Accepted(std::collections::BTreeMap<usize, Finding>);
+
+impl Accepted {
+    fn push(&mut self, f: Finding) {
+        self.0.insert(f.start, f);
+    }
+
+    fn overlaps(&self, start: usize, end: usize) -> bool {
+        // the last one starting before `end` also ends last
+        self.0
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, f)| start < f.end)
+    }
+
+    fn starts_at(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    fn into_sorted(self) -> Vec<Finding> {
+        self.0.into_values().collect()
+    }
+}
+
 /// Compiled set of detectors. Cheap to share (`&Detector` is `Sync`).
 #[derive(Debug, Clone)]
 pub struct Detector {
@@ -153,13 +183,18 @@ impl Detector {
     /// Compile the built-in detectors.
     pub fn new() -> Self {
         Self {
-            card: Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("valid regex"),
+            // separators as people type or paste them: `-`, ` - `, `.`, `/`,
+            // spaces, and the tab between two spreadsheet cells
+            card: Regex::new(
+                r"[0-9]+(?:(?:[ \t]{0,2}[-./][ \t]{0,2}|[ \t]{1,3})[0-9]+)*",
+            )
+            .expect("valid regex"),
             // mobile 010-1234-5678 / 01012345678 / +82-10-1234-5678, landline
             // 02-123-4567 / (031) 123-4567 / +82-2-..., internet phone 070-,
             // personal "safe numbers" 050x-. A home phone number identifies a
             // person as much as a mobile one does (개인정보보호법 제2조).
             phone: Regex::new(
-                r"(?:\+82[- ]?\(?0?|\(?0)(?:1[016789]|2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70|50[2-8])\)?[- .]?[0-9]{3,4}[- .]?[0-9]{4}",
+                r"(?:\+82[- ]?\(?0?|\(?0)(?:1[016789]|2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70|50[2-8])\)?(?:[ \t]{0,2}[-./][ \t]{0,2}|[ \t]{0,2})[0-9]{3,4}(?:[ \t]{0,2}[-./][ \t]{0,2}|[ \t]{0,2})[0-9]{4}",
             )
             .expect("valid regex"),
             email: Regex::new(
@@ -173,9 +208,9 @@ impl Detector {
             )
             .expect("valid regex"),
             passport_context: Regex::new(r"(?i)여권|passport").expect("valid regex"),
-            license_context: Regex::new(r"(?i)면허|driver'?s? ?licen[sc]e|driving ?licen[sc]e")
+            license_context: Regex::new(r"(?i)면허|driver'?s? ?licen[sc]e|driving ?licen[sc]e|licen[sc]e (?:no|num|number)(?-u:\b)")
                 .expect("valid regex"),
-            business_context: Regex::new(r"(?i)사업자|business (?:registration )?(?:number|no)")
+            business_context: Regex::new(r"(?i)사업자|(?-u:\b)(?:business|biz)(?: reg| registration)? ?(?:number|num|no)(?-u:\b)|(?-u:\b)brn(?-u:\b)")
                 .expect("valid regex"),
             license_region: Regex::new(
                 r"(?:서울|부산|경기|강원|충북|충남|전북|전남|경북|경남|제주|대구|인천|광주|대전|울산)[ -]?$",
@@ -187,6 +222,62 @@ impl Detector {
         }
     }
 
+    /// What the name of a JSON field says about its value, as a label that can
+    /// stand before the value: `customerName` -> `customer name`. `None` if
+    /// the name does not announce anything that needs context.
+    pub(crate) fn field_label(&self, key: &str) -> Option<String> {
+        let mut label = String::with_capacity(key.len() + 4);
+        let mut lower = false;
+        for c in normalize(key).chars() {
+            if c.is_ascii_uppercase() && lower {
+                label.push(' ');
+            }
+            lower = c.is_ascii_lowercase();
+            label.push(match c {
+                '_' | '-' | '.' => ' ',
+                c => c.to_ascii_lowercase(),
+            });
+        }
+        if label.len() > 3 && label.ends_with('s') {
+            label.pop(); // names, accounts
+        }
+        // about an account, but not its number
+        const OTHER_FIGURE: [&str; 11] = [
+            "액",
+            "일",
+            "일자",
+            "일시",
+            "잔고",
+            " at",
+            " time",
+            " date",
+            "amount",
+            "balance",
+            "timestamp",
+        ];
+        let account = self.account_context.is_match(&label)
+            && !OTHER_FIGURE.iter().any(|s| label.ends_with(s));
+        (account
+            || self.passport_context.is_match(&label)
+            || self.license_context.is_match(&label)
+            || self.business_context.is_match(&label)
+            || self.names.is_label(&label))
+        .then_some(label)
+    }
+
+    /// Like [`Detector::scan`] for the value of a field with this
+    /// [`Detector::field_label`].
+    pub(crate) fn scan_field(&self, label: &str, value: &str) -> Vec<Finding> {
+        let prefix = format!("{label}: \"");
+        let mut found = self.scan(&format!("{prefix}{value}"));
+        found.retain(|f| f.start >= prefix.len());
+        for f in &mut found {
+            f.start -= prefix.len();
+            f.end -= prefix.len();
+        }
+        found
+    }
+
     /// Scan `text` and return non-overlapping findings sorted by position.
     ///
     /// When two candidates overlap, the higher-priority kind wins
@@ -194,7 +285,7 @@ impl Detector {
     pub fn scan(&self, original: &str) -> Vec<Finding> {
         let norm = Normalized::new(original);
         let text: &str = &norm.text;
-        let mut accepted: Vec<Finding> = Vec::new();
+        let mut accepted = Accepted::default();
         // Cheap prefilters: every detector but e-mail and name needs a digit,
         // e-mail needs '@', names need Hangul. Most text has none of these.
         let bytes = text.as_bytes();
@@ -251,7 +342,7 @@ impl Detector {
             }
             if kind == PiiKind::Name {
                 for (start, end) in self.names.find(text) {
-                    if !accepted.iter().any(|f| f.start < end && start < f.end) {
+                    if !accepted.overlaps(start, end) {
                         accepted.push(Finding { kind, start, end });
                     }
                 }
@@ -279,7 +370,7 @@ impl Detector {
                     && (kind != PiiKind::Address || address_edges_ok(text, start, end))
                     && (kind != PiiKind::Phone
                         || phone_shape_ok(m.as_str()) && !chained(text, start, end))
-                    && !accepted.iter().any(|f| f.start < end && start < f.end);
+                    && !accepted.overlaps(start, end);
                 if ok {
                     accepted.push(Finding { kind, start, end });
                     pos = end;
@@ -291,7 +382,7 @@ impl Detector {
                 }
             }
         }
-        accepted.sort_by_key(|f| f.start);
+        let mut accepted = accepted.into_sorted();
         for f in &mut accepted {
             (f.start, f.end) = norm.original_range(f.start, f.end);
         }
@@ -303,22 +394,81 @@ impl Detector {
 /// `None` = drop it (invisible), `Some(c)` = use `c`.
 fn canonical(c: char) -> Option<char> {
     match c {
-        // invisible: soft hyphen, zero-width space/non-joiner/joiner, word joiner, BOM
-        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => None,
+        // invisible: soft hyphen, combining grapheme joiner, zero-width and
+        // direction marks, word joiner, invisible operators, variation
+        // selectors, BOM, tag characters
+        '\u{00AD}'
+        | '\u{034F}'
+        | '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E01EF}' => None,
         // dashes and minus signs
         '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' => Some('-'),
         // no-break, typographic and ideographic spaces
         '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => Some(' '),
         // fullwidth ASCII block (digits, letters, @, ., -, +)
         '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
+        // bold, double-struck, monospace … digits
+        '\u{1D7CE}'..='\u{1D7FF}' => char::from_digit((c as u32 - 0x1D7CE) % 10, 10),
         _ => Some(c),
     }
+}
+
+/// Join a Hangul jamo with what precedes it: consonant + vowel, or an open
+/// syllable + final consonant (Unicode 3.12). macOS writes file names split.
+fn join_jamo(prev: char, c: char) -> Option<char> {
+    let (p, c) = (prev as u32, c as u32);
+    match (p, c) {
+        (0x1100..=0x1112, 0x1161..=0x1175) => {
+            char::from_u32(0xAC00 + ((p - 0x1100) * 21 + (c - 0x1161)) * 28)
+        }
+        (0xAC00..=0xD7A3, 0x11A8..=0x11C2) if (p - 0xAC00).is_multiple_of(28) => {
+            char::from_u32(p + (c - 0x11A7))
+        }
+        _ => None,
+    }
+}
+
+/// Read a JSON string escape at the start of `s`, which begins with `\`:
+/// `\uXXXX` (surrogate pairs too), `\t`, `\n`, `\r`, `\"`, `\/`. JSON inside
+/// a JSON string doubles the backslashes, so any number of them is accepted.
+/// Returns the character and the bytes read.
+fn json_escape(s: &str) -> Option<(char, usize)> {
+    let unit = |s: &str| -> Option<(u32, usize)> {
+        let slashes = s.bytes().take_while(|b| *b == b'\\').count();
+        let hex = s.get(slashes + 1..slashes + 5)?;
+        (slashes > 0 && s.as_bytes()[slashes] == b'u' && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| (u32::from_str_radix(hex, 16).unwrap_or(0), slashes + 5))
+    };
+    if let Some((hi, n)) = unit(s) {
+        if let (0xD800..=0xDBFF, Some((lo @ 0xDC00..=0xDFFF, m))) = (hi, unit(&s[n..])) {
+            let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+            return Some((char::from_u32(c)?, n + m));
+        }
+        return Some((char::from_u32(hi).unwrap_or('\u{FFFD}'), n));
+    }
+    let slashes = s.bytes().take_while(|b| *b == b'\\').count();
+    let c = match s.as_bytes().get(slashes)? {
+        b't' => '\t',
+        b'n' => '\n',
+        b'r' => '\r',
+        b'"' => '"',
+        b'/' => '/',
+        _ => return None,
+    };
+    Some((c, slashes + 1))
 }
 
 /// Canonical form of `s` (see module docs). Used by the masker so partial
 /// masking and tokenization see the same value the detector validated.
 pub fn normalize(s: &str) -> String {
-    s.chars().filter_map(canonical).collect()
+    Normalized::new(s).text.into_owned()
 }
 
 /// Normalized text plus a byte-offset map back to the original.
@@ -332,22 +482,36 @@ struct Normalized<'a> {
 
 impl<'a> Normalized<'a> {
     fn new(original: &'a str) -> Self {
-        if original.is_ascii() || original.chars().all(|c| canonical(c) == Some(c)) {
+        let plain = |c: char| canonical(c) == Some(c) && !('\u{1161}'..='\u{11C2}').contains(&c);
+        if !original.as_bytes().contains(&b'\\')
+            && (original.is_ascii() || original.chars().all(plain))
+        {
             return Self {
                 text: std::borrow::Cow::Borrowed(original),
                 map: None,
             };
         }
         let mut text = String::with_capacity(original.len());
-        let mut map = Vec::with_capacity(original.len());
-        for (i, c) in original.char_indices() {
-            if let Some(n) = canonical(c) {
-                let end = i + c.len_utf8();
-                for _ in 0..n.len_utf8() {
-                    map.push((i, end));
-                }
-                text.push(n);
+        let mut map: Vec<(usize, usize)> = Vec::with_capacity(original.len());
+        let mut i = 0;
+        while let Some(c) = original[i..].chars().next() {
+            let (c, len) = match c {
+                '\\' => json_escape(&original[i..]).unwrap_or((c, 1)),
+                _ => (c, c.len_utf8()),
+            };
+            let mut start = i;
+            i += len;
+            let Some(mut n) = canonical(c) else {
+                continue;
+            };
+            if let Some(joined) = text.chars().next_back().and_then(|p| join_jamo(p, n)) {
+                text.pop();
+                start = map[text.len()].0;
+                map.truncate(text.len());
+                n = joined;
             }
+            map.extend(std::iter::repeat_n((start, i), n.len_utf8()));
+            text.push(n);
         }
         Self {
             text: std::borrow::Cow::Owned(text),
@@ -391,12 +555,7 @@ impl Detector {
     ///
     /// Right to left, so that in two numbers written back to back the first
     /// one sees that the letter after it starts another passport number.
-    fn scan_passports(
-        &self,
-        text: &str,
-        chains: &[Vec<(usize, usize)>],
-        accepted: &mut Vec<Finding>,
-    ) {
+    fn scan_passports(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
         let b = text.as_bytes();
         let word = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
         for &(from, to) in chains.iter().rev().flat_map(|c| c.iter().rev()) {
@@ -421,10 +580,10 @@ impl Detector {
                 _ => continue,
             };
             let glued_before = start > 0 && word(b.get(start - 1));
-            let glued_after = word(b.get(end)) && !accepted.iter().any(|f| f.start == end);
+            let glued_after = word(b.get(end)) && !accepted.starts_at(end);
             if !glued_before
                 && !glued_after
-                && !accepted.iter().any(|f| f.start < end && start < f.end)
+                && !accepted.overlaps(start, end)
                 && (!labelled_only || Self::has_context(&self.passport_context, text, start))
             {
                 accepted.push(Finding {
@@ -466,17 +625,12 @@ impl Detector {
     /// the longest run of 1–4 whole groups with 10–14 digits that does not
     /// overlap an earlier finding and has banking context right before it.
     /// Whole groups only, so a digit is never split from its neighbours.
-    fn scan_accounts(
-        &self,
-        text: &str,
-        chains: &[Vec<(usize, usize)>],
-        accepted: &mut Vec<Finding>,
-    ) {
-        // account numbers are dash-separated only: split chains at spaces
+    fn scan_accounts(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
+        // account numbers are dash-separated only: split chains elsewhere
         let bytes = text.as_bytes();
         let runs = chains
             .iter()
-            .flat_map(|c| c.split_inclusive(|g| bytes.get(g.1) == Some(&b' ')));
+            .flat_map(|c| c.split_inclusive(|g| !plain_dash(bytes, g.1)));
         for groups in runs {
             let mut i = 0;
             while i < groups.len() {
@@ -488,7 +642,7 @@ impl Detector {
                         break;
                     }
                     let (start, end) = (groups[i].0, g.1);
-                    if accepted.iter().any(|f| f.start < end && start < f.end) {
+                    if accepted.overlaps(start, end) {
                         break;
                     }
                     if n >= 10 {
@@ -513,23 +667,22 @@ impl Detector {
     }
 
     /// RRNs are one 13-digit group or a 6-digit group followed by a
-    /// 7-digit group after one `-` or space (`900101-1234567`), taken from
-    /// the shared digit chains: the same as matching `[0-9]{6}[- ]?[0-9]{7}`
-    /// with digit boundaries, without another pass over the text.
-    fn scan_rrns(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+    /// 7-digit group after any separator (`900101-1234567`), taken from the
+    /// shared digit chains.
+    fn scan_rrns(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
         for groups in chains {
             let mut i = 0;
             while i < groups.len() {
                 let g = groups[i];
                 let cand = match (g.1 - g.0, groups.get(i + 1)) {
                     (13, _) => Some((g.0, g.1, i)),
-                    (6, Some(h)) if h.1 - h.0 == 7 && h.0 == g.1 + 1 => Some((g.0, h.1, i + 1)),
+                    (6, Some(h)) if h.1 - h.0 == 7 => Some((g.0, h.1, i + 1)),
                     _ => None,
                 };
                 match cand {
                     Some((start, end, j))
                         if rrn_plausible(&text[start..end], self.this_year)
-                            && !accepted.iter().any(|f| f.start < end && start < f.end) =>
+                            && !accepted.overlaps(start, end) =>
                     {
                         accepted.push(Finding {
                             kind: PiiKind::Rrn,
@@ -552,7 +705,7 @@ fn scan_layouts(
     kind: PiiKind,
     text: &str,
     chains: &[Vec<(usize, usize)>],
-    accepted: &mut Vec<Finding>,
+    accepted: &mut Accepted,
     ok: impl Fn(&[usize], usize, usize) -> bool,
 ) {
     for groups in chains {
@@ -567,8 +720,9 @@ fn scan_layouts(
             let hit = (1..=n).rev().find(|&k| {
                 let end = groups[i + k - 1].1;
                 ok(&lens[..k], start, end)
+                    && one_number(text, &groups[i..i + k])
                     && !chained(text, start, end)
-                    && !accepted.iter().any(|f| f.start < end && start < f.end)
+                    && !accepted.overlaps(start, end)
             });
             if let Some(k) = hit {
                 accepted.push(Finding {
@@ -587,7 +741,7 @@ fn scan_layouts(
 /// digits. Working on whole groups avoids two problems of a plain greedy
 /// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
 /// reporting a window inside a longer reference number.
-fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
     for groups in chains {
         let mut i = 0;
         while i < groups.len() {
@@ -608,7 +762,7 @@ fn first_card_from(
     text: &str,
     groups: &[(usize, usize)],
     i: usize,
-    accepted: &[Finding],
+    accepted: &Accepted,
 ) -> Option<(usize, Finding)> {
     let mut ndigits = 0;
     for (j, g) in groups.iter().enumerate().skip(i) {
@@ -619,8 +773,9 @@ fn first_card_from(
         let (start, end) = (groups[i].0, g.1);
         if ndigits >= 12
             && card_layout_ok(&groups[i..=j])
+            && one_number(text, &groups[i..=j])
             && card_ok(&text[start..end])
-            && !accepted.iter().any(|f| f.start < end && start < f.end)
+            && !accepted.overlaps(start, end)
         {
             return Some((
                 j,
@@ -633,6 +788,23 @@ fn first_card_from(
         }
     }
     None
+}
+
+/// The separator at `at` is a single `-` between two digits.
+fn plain_dash(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at) == Some(&b'-') && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+}
+
+/// Are the separators between `groups` those of one number? Plain spaces and
+/// dashes may mix; anything wider must be the same throughout, and a tab
+/// separates cells of a table.
+fn one_number(text: &str, groups: &[(usize, usize)]) -> bool {
+    let mut seps = groups.windows(2).map(|w| &text[w[0].1..w[1].0]);
+    let Some(first) = seps.clone().next() else {
+        return true;
+    };
+    seps.clone().all(|s| matches!(s, " " | "-"))
+        || !first.contains('\t') && seps.all(|s| s == first)
 }
 
 /// Byte ranges (offset by `base`) of the digit runs in `chain`.
@@ -697,7 +869,18 @@ fn phone_shape_ok(s: &str) -> bool {
     let rest = s.strip_prefix("+82").unwrap_or(s);
     let rest = rest.trim_start_matches([' ', '-', '(']);
     let rest = rest.strip_prefix('0').unwrap_or(rest);
-    rest.starts_with('1') || s.contains(['-', ' ', '.', ')'])
+    rest.starts_with('1') || s.contains(['-', ' ', '.', ')', '/', '\t'])
+}
+
+/// `1.` or `12.` at the start of a word: a list number, not part of what
+/// follows.
+fn list_number_before(before: &str) -> bool {
+    let Some(rest) = before.strip_suffix('.') else {
+        return false;
+    };
+    let number = rest.trim_end_matches(|c: char| c.is_ascii_digit());
+    (1..=2).contains(&(rest.len() - number.len()))
+        && number.chars().next_back().is_none_or(char::is_whitespace)
 }
 
 /// True if `[start, end)` is glued to more digit groups by a separator
@@ -709,7 +892,7 @@ fn chained(text: &str, start: usize, end: usize) -> bool {
     // `]` / `[` = a masking marker that replaced digits, so masking stays idempotent
     let digit_before = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == ']');
     let digit_after = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '[');
-    (sep(before.next()) && digit_before(before.next()))
+    (sep(before.next()) && digit_before(before.next()) && !list_number_before(&text[..start]))
         || (sep(after.next()) && digit_after(after.next()))
 }
 
@@ -1181,5 +1364,96 @@ mod tests {
         );
         // the label belongs to the first number only
         assert_eq!(kinds("여권 M12345678, D11223344"), vec![PiiKind::Passport]);
+    }
+
+    #[test]
+    fn separators_people_actually_use() {
+        for sep in ["\t", ".", "/", " - ", "- ", "  "] {
+            let rrn = format!("900101{sep}1234567");
+            assert_eq!(kinds(&rrn), vec![PiiKind::Rrn], "{rrn:?}");
+            let phone = format!("010{sep}1234{sep}5678");
+            assert_eq!(kinds(&phone), vec![PiiKind::Phone], "{phone:?}");
+        }
+        for sep in [".", "/", " - "] {
+            let card = ["4111", "1111", "1111", "1111"].join(sep);
+            assert_eq!(kinds(&card), vec![PiiKind::CardNumber], "{card:?}");
+        }
+        // list numbers
+        assert_eq!(kinds("1.010-1234-5678"), vec![PiiKind::Phone]);
+        assert_eq!(kinds("12.900101-1234567"), vec![PiiKind::Rrn]);
+        // two spreadsheet columns, two rows
+        assert_eq!(
+            kinds("900101-1234567\t010-1234-5678\n800101-2234567\t010-8765-4321"),
+            vec![PiiKind::Rrn, PiiKind::Phone, PiiKind::Rrn, PiiKind::Phone]
+        );
+    }
+
+    #[test]
+    fn wider_separators_do_not_turn_figures_into_identifiers() {
+        for text in [
+            "2026.12.23 14:20",
+            "2026/12/23 - 2027/01/05",
+            "1,234.56\t7,890.12",
+            "2024\t4111\t1111\t1111\t1111", // cells of a table, not one card
+            "192.168.010.123",
+            "3.14159265\t2.71828182",
+            "환율 1.385 - 1.402",
+        ] {
+            assert!(kinds(text).is_empty(), "{text:?} -> {:?}", kinds(text));
+        }
+    }
+
+    #[test]
+    fn decomposed_hangul_is_read_as_syllables() {
+        // "예금주 홍길동" with every syllable split into jamo, as macOS file names are
+        let nfd = "\u{110B}\u{1168}\u{1100}\u{1173}\u{11B7}\u{110C}\u{116E} \
+                   \u{1112}\u{1169}\u{11BC}\u{1100}\u{1175}\u{11AF}\u{1103}\u{1169}\u{11BC} 확인";
+        let f = Detector::new().scan(nfd);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, PiiKind::Name);
+        assert_eq!(normalize(&nfd[f[0].start..f[0].end]), "홍길동");
+        assert_eq!(&nfd[f[0].end..], " 확인");
+    }
+
+    #[test]
+    fn json_escapes_in_text_are_read() {
+        let d = Detector::new();
+        for (text, kind, plain) in [
+            // python json.dumps of {"name": "홍길동"}, as in tool call arguments
+            (r#"{"name": "\ud64d\uae38\ub3d9"}"#, PiiKind::Name, "홍길동"),
+            (
+                r#"{\"name\": \"\\ud64d\\uae38\\ub3d9\"}"#,
+                PiiKind::Name,
+                "홍길동",
+            ),
+            (
+                r#"{"\uacc4\uc88c": "110-123-456789"}"#,
+                PiiKind::AccountNumber,
+                "110-123-456789",
+            ),
+            (r"9\u00300101\u002d1234567", PiiKind::Rrn, "900101-1234567"),
+            (r"900101\t1234567", PiiKind::Rrn, "900101\t1234567"),
+        ] {
+            let f = d.scan(text);
+            assert_eq!(f.len(), 1, "{text}");
+            assert_eq!(f[0].kind, kind);
+            assert_eq!(normalize(&text[f[0].start..f[0].end]), plain);
+        }
+    }
+
+    #[test]
+    fn invisible_marks_and_styled_digits_do_not_hide_a_number() {
+        assert_eq!(kinds("900101\u{200E}-1234567"), vec![PiiKind::Rrn]);
+        assert_eq!(kinds("9\u{FE0F}00101-1234567"), vec![PiiKind::Rrn]);
+        assert_eq!(kinds("\u{1D7D7}00101-1234567"), vec![PiiKind::Rrn]); // bold 9
+    }
+
+    #[test]
+    fn dense_input_is_scanned_in_linear_time() {
+        // quadratic overlap checks took minutes on this in a debug build
+        let text: String = (0..40_000).map(|i| format!("u{i}@example.com\n")).collect();
+        let started = std::time::Instant::now();
+        assert_eq!(Detector::new().scan(&text).len(), 40_000);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }

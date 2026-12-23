@@ -115,7 +115,21 @@ impl Masker {
 
     /// Mask all findings in `text`, accumulating counts into `stats`.
     pub fn mask_text(&self, text: &str, stats: &mut MaskStats) -> String {
-        let findings = self.detector.scan(text);
+        self.mask_value(None, text, stats)
+    }
+
+    /// [`Masker::mask_text`] for the value of a JSON field, whose name
+    /// ([`Masker::field_label`]) counts as context.
+    pub(crate) fn mask_value(
+        &self,
+        label: Option<&str>,
+        text: &str,
+        stats: &mut MaskStats,
+    ) -> String {
+        let findings = match label {
+            Some(label) => self.detector.scan_field(label, text),
+            None => self.detector.scan(text),
+        };
         if findings.is_empty() {
             return text.to_owned();
         }
@@ -132,9 +146,14 @@ impl Masker {
         out
     }
 
+    pub(crate) fn field_label(&self, key: &str) -> Option<String> {
+        self.detector.field_label(key)
+    }
+
     /// Mask a JSON document in place, recursively:
     ///
-    /// * string values;
+    /// * string values, with the name of their field as context
+    ///   (`{"계좌번호": "110-…"}`);
     /// * **object keys** (`{"900101-1234567": {...}}` must not leak either);
     ///   if two masked keys collide, later ones get a `#2`, `#3` … suffix so
     ///   no entry is silently dropped;
@@ -142,25 +161,37 @@ impl Masker {
     ///   `4111111111111111` rather than `"4111…"`): the number is replaced by
     ///   the masked string, so the type changes from number to string.
     pub fn mask_json(&self, value: &mut Value, stats: &mut MaskStats) {
+        self.mask_json_field(None, value, stats);
+    }
+
+    pub(crate) fn mask_json_field(
+        &self,
+        label: Option<&str>,
+        value: &mut Value,
+        stats: &mut MaskStats,
+    ) {
         match value {
             Value::String(s) => {
-                let masked = self.mask_text(s, stats);
+                let masked = self.mask_value(label, s, stats);
                 *s = masked;
             }
             Value::Number(n) => {
                 let text = n.to_string();
-                let masked = self.mask_text(&text, stats);
+                let masked = self.mask_value(label, &text, stats);
                 if masked != text {
                     *value = Value::String(masked);
                 }
             }
-            Value::Array(items) => items.iter_mut().for_each(|v| self.mask_json(v, stats)),
+            Value::Array(items) => items
+                .iter_mut()
+                .for_each(|v| self.mask_json_field(label, v, stats)),
             Value::Object(map) => {
                 let old = std::mem::take(map);
+                let mut taken = KeyCounter::new();
                 for (k, mut v) in old {
-                    self.mask_json(&mut v, stats);
+                    self.mask_json_field(self.field_label(&k).as_deref(), &mut v, stats);
                     let key = self.mask_text(&k, stats);
-                    insert_unique(map, key, v);
+                    insert_unique(map, &mut taken, key, v);
                 }
             }
             Value::Null | Value::Bool(_) => {}
@@ -179,15 +210,27 @@ impl Masker {
     }
 }
 
+/// Next suffix to try for each key that collided, so that inserting many
+/// equal keys does not start over at `#2` every time.
+pub(crate) type KeyCounter = std::collections::HashMap<String, usize>;
+
 /// Insert under `key`, or `key#2`, `key#3` … if masking made it collide.
-pub(crate) fn insert_unique(map: &mut serde_json::Map<String, Value>, key: String, v: Value) {
-    let mut unique = key.clone();
-    let mut i = 2;
-    while map.contains_key(&unique) {
-        unique = format!("{key}#{i}");
-        i += 1;
+pub(crate) fn insert_unique(
+    map: &mut serde_json::Map<String, Value>,
+    taken: &mut KeyCounter,
+    key: String,
+    v: Value,
+) {
+    if !map.contains_key(&key) {
+        map.insert(key, v);
+        return;
     }
-    map.insert(unique, v);
+    let next = taken.entry(key.clone()).or_insert(2);
+    while map.contains_key(&format!("{key}#{next}")) {
+        *next += 1;
+    }
+    map.insert(format!("{key}#{next}"), v);
+    *next += 1;
 }
 
 /// Canonical form used for tokenization so `4111-1111-…` and `4111 1111 …`

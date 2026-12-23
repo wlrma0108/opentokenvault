@@ -333,8 +333,10 @@ impl NameDetector {
                 .chain(TITLES.split('|'))
                 .filter_map(|t| t.chars().next())
                 .collect(),
-            label_before: Regex::new(&format!(r"(?:^|[^가-힣])(?:{LABELS})\s*[:：=]?\s*\(?$"))
-                .expect("valid regex"),
+            label_before: Regex::new(&format!(
+                r#"(?:^|[^가-힣])(?:{LABELS})["']?\s*[:：=]?\s*\[?["'(]?$"#
+            ))
+            .expect("valid regex"),
             title_after: Regex::new(&format!(r"^(?: ?(?:{HONORIFICS})| (?:{TITLES}))"))
                 .expect("valid regex"),
             age_after: Regex::new(r"^\([0-9]{1,3}(?:[)·,]|세)").expect("valid regex"),
@@ -371,7 +373,9 @@ impl NameDetector {
             || self.left_word(text, start)
             || (next == Some('(') && self.age_after.is_match(rest))
             || (self.title_may_follow(rest) && self.titled(rest))
-            || self.labeled(text, start);
+            // A quoted value is the whole name, or none: "신용조회" is no 신용조.
+            || (self.labeled(text, start)
+                && (next.is_none_or(|c| !is_hangul(c)) || !text[..start].ends_with(['"', '\''])));
         context && !self.stopword(&text[start..end])
     }
 
@@ -417,7 +421,8 @@ impl NameDetector {
     }
 
     fn labeled(&self, text: &str, start: usize) -> bool {
-        let before = text[..start].trim_end_matches([' ', '\t', ':', '：', '=', '(']);
+        let before =
+            text[..start].trim_end_matches([' ', '\t', ':', '：', '=', '(', '"', '\'', '[']);
         if !before
             .chars()
             .next_back()
@@ -430,6 +435,12 @@ impl NameDetector {
             from += 1;
         }
         self.label_before.is_match(&text[from..start])
+    }
+
+    /// Does `label`, put before a value, announce a name?
+    pub(crate) fn is_label(&self, label: &str) -> bool {
+        label.ends_with(|c| LABEL_LAST.contains(c))
+            && self.label_before.is_match(&format!("{label}: "))
     }
 
     /// Byte ranges of names in `text`, sorted, non-overlapping.
