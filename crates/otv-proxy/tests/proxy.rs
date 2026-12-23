@@ -21,6 +21,7 @@ async fn echo(uri: Uri, headers: HeaderMap, body: Bytes) -> axum::Json<Value> {
     axum::Json(json!({
         "path": uri.to_string(),
         "auth": headers.get("authorization").and_then(|v| v.to_str().ok()),
+        "x_customer": headers.get("x-customer").and_then(|v| v.to_str().ok()),
         "body": String::from_utf8_lossy(&body),
     }))
 }
@@ -31,16 +32,27 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+async fn redirector() -> axum::response::Redirect {
+    axum::response::Redirect::temporary("http://127.0.0.1:9/elsewhere")
+}
+
 async fn harness() -> Harness {
-    let upstream = spawn(Router::new().fallback(echo)).await;
+    let upstream = spawn(
+        Router::new()
+            .route("/redirect", axum::routing::post(redirector))
+            .fallback(echo),
+    )
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let state = AppState {
-        client: reqwest::Client::new(),
+        client: otv_proxy::upstream_client(std::time::Duration::from_secs(5)).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         max_body: 64 * 1024,
+        allow_binary: false,
+        metrics: Default::default(),
     };
     let proxy = spawn(router(state)).await;
     Harness {
@@ -146,4 +158,202 @@ async fn healthz_is_local() {
         .await
         .unwrap();
     assert_eq!(v["status"], "ok");
+}
+
+#[tokio::test]
+async fn url_path_query_and_headers_are_masked() {
+    let h = harness().await;
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "{}/v1/customers/900101-1234567/cards?pan=4111111111111111&mail=hong%40bank.co.kr&page=2",
+            h.proxy
+        ))
+        .header("authorization", "Bearer sk-4111111111111111")
+        .header("x-customer", "010-1234-5678")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "4");
+    let echoed: Value = resp.json().await.unwrap();
+    let path = echoed["path"].as_str().unwrap();
+    assert!(
+        path.starts_with("/v1/customers/%5BREDACTED%3ARRN%5D/cards?"),
+        "{path}"
+    );
+    assert!(path.contains("pan=%5BREDACTED%3ACARD%5D"), "{path}");
+    assert!(
+        path.contains("mail=%5BREDACTED%3AEMAIL%5D") && path.contains("page=2"),
+        "{path}"
+    );
+    assert_eq!(echoed["x_customer"], "[REDACTED:PHONE]");
+    assert_eq!(
+        echoed["auth"], "Bearer sk-4111111111111111",
+        "credentials are not touched"
+    );
+
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(
+        !log.contains("900101") && !log.contains("4111111111111111"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn untouched_urls_keep_their_encoding() {
+    let h = harness().await;
+    let resp = reqwest::get(format!("{}/a%2Fb/c?q=hello+world&x=%E2%9C%93", h.proxy))
+        .await
+        .unwrap();
+    let echoed: Value = resp.json().await.unwrap();
+    assert_eq!(echoed["path"], "/a%2Fb/c?q=hello+world&x=%E2%9C%93");
+}
+
+#[tokio::test]
+async fn upstream_redirects_are_not_followed() {
+    let h = harness().await;
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/redirect", h.proxy))
+        .body("hi")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        307,
+        "the 3xx is handed back, not followed by the proxy"
+    );
+}
+
+#[tokio::test]
+async fn form_encoded_bodies_are_decoded_before_matching() {
+    let h = harness().await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/form", h.proxy))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("mail=hong%40bank.co.kr&rrn=900101%2D1234567&900101-1234567=x&n=1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "3");
+    let echoed: Value = resp.json().await.unwrap();
+    let body = echoed["body"].as_str().unwrap();
+    assert!(!body.contains("900101") && !body.contains("hong"), "{body}");
+    assert!(body.contains("n=1"));
+}
+
+#[tokio::test]
+async fn unparsable_or_too_deep_json_is_refused() {
+    let h = harness().await;
+    // 200 levels of nesting exceed serde_json's recursion limit; the RRN is
+    // hidden in \u escapes that plain-text matching would not see.
+    let deep = format!(
+        "{}\"\\u0039\\u0030\\u0030\\u0031\\u0030\\u0031-1234567\"{}",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    for body in [deep, "{\"a\": 9001011234567".to_string()] {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/messages", h.proxy))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert_eq!(log.matches("unparsable_json").count(), 2);
+}
+
+#[tokio::test]
+async fn unicode_lookalikes_do_not_bypass_the_proxy() {
+    let h = harness().await;
+    let req = json!({"content": "주민 ９００１０１－１２３４５６７, 900101\u{2013}1234567, 9001\u{200B}01-1234567, +82-10-1234-5678"});
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/messages", h.proxy))
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-otv-masked"], "4");
+    let echoed: Value = resp.json().await.unwrap();
+    let sent = echoed["body"].as_str().unwrap();
+    assert_eq!(sent.matches("[REDACTED:RRN]").count(), 3, "{sent}");
+    assert!(
+        sent.contains("[REDACTED:PHONE]") && !sent.contains('\u{200B}'),
+        "{sent}"
+    );
+}
+
+#[tokio::test]
+async fn metrics_count_masked_and_blocked_without_content() {
+    let h = harness().await;
+    let c = reqwest::Client::new();
+    c.post(format!("{}/v1/x", h.proxy))
+        .json(&json!({"m": "900101-1234567 환불 계좌 110-123-456789"}))
+        .send()
+        .await
+        .unwrap();
+    c.post(format!("{}/v1/x", h.proxy))
+        .body(vec![0xffu8, 0x00])
+        .send()
+        .await
+        .unwrap();
+    let m = c
+        .get(format!("{}/_otv/metrics", h.proxy))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(m.contains("otv_requests_forwarded_total 1"), "{m}");
+    assert!(
+        m.contains("otv_requests_blocked_total{reason=\"non_text_body\"} 1"),
+        "{m}"
+    );
+    assert!(m.contains("otv_masked_total{kind=\"rrn\"} 1"), "{m}");
+    assert!(m.contains("otv_masked_total{kind=\"account\"} 1"), "{m}");
+    assert!(!m.contains("900101") && !m.contains("456789"));
+}
+
+/// A resident registration number in a base64 document used to be forwarded
+/// with `x-otv-masked: 0`.
+#[tokio::test]
+async fn base64_attachments_are_inspected_or_blocked() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let h = harness().await;
+    let client = reqwest::Client::new();
+    let send = |media: &str, data: String| {
+        client
+            .post(format!("{}/v1/messages", h.proxy))
+            .json(
+                &json!({"messages": [{"role": "user", "content": [{"type": "document",
+                "source": {"type": "base64", "media_type": media, "data": data}}]}]}),
+            )
+            .send()
+    };
+
+    let text = "고객 900101-1234567 카드 4111 1111 1111 1111";
+    let resp = send("text/plain", STANDARD.encode(text)).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-otv-masked"], "2");
+    let echoed: Value = resp.json().await.unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    let data = sent["messages"][0]["content"][0]["source"]["data"]
+        .as_str()
+        .unwrap();
+    let decoded = String::from_utf8(STANDARD.decode(data).unwrap()).unwrap();
+    assert_eq!(decoded, "고객 [REDACTED:RRN] 카드 [REDACTED:CARD]");
+
+    let resp = send("image/png", STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 415);
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(log.contains("uninspectable_attachment"));
+    assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 2);
 }

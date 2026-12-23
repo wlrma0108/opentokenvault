@@ -22,7 +22,7 @@ fn precision_and_recall_floors() {
     for src in [
         "neg_bad_date_rrn",
         "neg_luhn_fail_card",
-        "neg_landline",
+        "neg_business_number",
         "neg_account",
         "neg_order_id",
         "neg_misc",
@@ -35,4 +35,10 @@ fn precision_and_recall_floors() {
         );
     }
     assert!(r.per_kind[&PiiKind::Phone].fp == 0);
+    // Unicode look-alikes (dashes, fullwidth, zero-width, NBSP, +82) must not bypass detection
+    assert!(
+        r.recall_by_source["evasion"].recall() >= 0.995,
+        "evasion recall {:.4}",
+        r.recall_by_source["evasion"].recall()
+    );
 }

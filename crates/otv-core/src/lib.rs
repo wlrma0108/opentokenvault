@@ -3,10 +3,13 @@
 //! Core building blocks of **OpenTokenVault (OTV)**:
 //!
 //! * [`detect`] – detectors for Korean personal / financial identifiers
-//!   (주민등록번호·외국인등록번호, card PAN, mobile phone, e-mail) with
-//!   structural validation (date check, Luhn) to keep false positives low.
+//!   (주민등록번호·외국인등록번호, card PAN, phone, e-mail, bank account,
+//!   street address, personal name) with structural validation (date check,
+//!   Luhn, IIN) or required context to keep false positives low.
 //! * [`mask`] – policy-driven masking of plain text and JSON documents
 //!   (irreversible redaction by default; partial masking; vault tokenization).
+//! * [`encoded`] – the same masking inside base64 attachments and `data:`
+//!   URLs, refusing what cannot be decoded to text.
 //! * [`vault`] – reversible tokenization backed by AES-256-GCM envelope
 //!   encryption with DEK rotation before the GCM random-nonce safety limit.
 //! * [`audit`] – an append-only, SHA-256 hash-chained audit log whose
@@ -17,10 +20,14 @@
 
 pub mod audit;
 pub mod detect;
+pub mod encoded;
 pub mod mask;
+pub mod names;
+mod names_data;
 pub mod vault;
 
-pub use audit::{AuditError, AuditLog, VerifyReport};
+pub use audit::{verify_with_anchor, AuditError, AuditLog, VerifyReport};
 pub use detect::{Detector, Finding, PiiKind};
-pub use mask::{MaskMode, MaskStats, Masker, Policy};
+pub use encoded::{Inspection, Uninspectable};
+pub use mask::{MaskMode, MaskStats, Masker, Policy, PolicyError};
 pub use vault::{Vault, VaultError};

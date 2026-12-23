@@ -5,7 +5,7 @@
 //! business sentence containing either a real-shaped identifier (positive,
 //! with its exact byte span recorded) or a **hard negative**: a number that
 //! looks like an identifier but must not be reported (invalid dates,
-//! Luhn failures, landlines, account numbers, order ids, timestamps,
+//! Luhn failures, business numbers, account numbers, order ids, timestamps,
 //! amounts …).
 //!
 //! All values are synthetic. No real person's data is used.
@@ -160,13 +160,22 @@ fn gen_card(rng: &mut StdRng) -> String {
 }
 
 fn gen_phone(rng: &mut StdRng) -> String {
-    let p = ["010", "010", "010", "010", "011", "016", "017", "019"][rng.gen_range(0..8)];
-    let mid_len = if p == "010" { 4 } else { rng.gen_range(3..=4) };
+    let p = [
+        "010", "010", "010", "010", "011", "016", "017", "019", "02", "031", "051", "070",
+    ][rng.gen_range(0..12)];
+    let mobile = p.starts_with("01");
+    let mid_len = if p == "010" || p == "070" {
+        4
+    } else {
+        rng.gen_range(3..=4)
+    };
     let mid = digits(rng, mid_len);
     let last = digits(rng, 4);
     match rng.gen_range(0..4) {
         0 | 1 => format!("{p}-{mid}-{last}"),
-        2 => format!("{p}{mid}{last}"),
+        // only mobile numbers are detected without separators
+        2 if mobile => format!("{p}{mid}{last}"),
+        2 => format!("({p}) {mid}-{last}"),
         _ => format!("{p}.{mid}.{last}"),
     }
 }
@@ -193,6 +202,57 @@ fn gen_email(rng: &mut StdRng) -> String {
         rng.gen_range(1..99),
         doms[rng.gen_range(0..doms.len())]
     )
+}
+
+// ---------- evasions: same identifiers, written to slip past naive regexes ----------
+
+fn fullwidth(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Returns (kind, text). Every variant is something an LLM reads exactly like
+/// the plain form: Unicode dashes, fullwidth forms, zero-width characters,
+/// no-break spaces, or the international phone prefix.
+fn gen_evasion(rng: &mut StdRng) -> (PiiKind, String) {
+    match rng.gen_range(0..7) {
+        0 => (PiiKind::Rrn, gen_rrn_dashed(rng).replace('-', "\u{2013}")), // en dash
+        1 => (PiiKind::Rrn, fullwidth(&gen_rrn_dashed(rng))),
+        2 => {
+            let r = gen_rrn_dashed(rng);
+            (PiiKind::Rrn, format!("{}\u{200B}{}", &r[..3], &r[3..])) // zero-width space
+        }
+        3 => {
+            let c = gen_card(rng).replace([' ', '-'], "");
+            let g: Vec<&str> = (0..c.len())
+                .step_by(4)
+                .map(|i| &c[i..(i + 4).min(c.len())])
+                .collect();
+            (PiiKind::CardNumber, g.join("\u{00A0}")) // no-break spaces
+        }
+        4 => {
+            let p = format!("010-{}-{}", digits(rng, 4), digits(rng, 4));
+            (PiiKind::Phone, format!("+82-{}", &p[1..])) // +82-10-xxxx-xxxx
+        }
+        5 => (
+            PiiKind::Phone,
+            fullwidth(&format!("010-{}-{}", digits(rng, 4), digits(rng, 4))),
+        ),
+        _ => (PiiKind::Email, fullwidth(&gen_email(rng))),
+    }
+}
+
+fn gen_rrn_dashed(rng: &mut StdRng) -> String {
+    loop {
+        let r = gen_rrn(rng);
+        if r.contains('-') {
+            return r;
+        }
+    }
 }
 
 // ---------- hard negatives ----------
@@ -232,15 +292,12 @@ fn neg_luhn_fail_card(rng: &mut StdRng) -> String {
     group(&format!("{body}{bad}"), &[4, 4, 4, 4], "-")
 }
 
-fn neg_landline(rng: &mut StdRng) -> String {
-    let area = ["02", "031", "051", "1588", "070"][rng.gen_range(0..5)];
-    if area == "1588" {
-        format!("1588-{}", digits(rng, 4))
-    } else {
-        let n = rng.gen_range(3..=4);
-        let mid = digits(rng, n);
-        format!("{area}-{mid}-{}", digits(rng, 4))
-    }
+/// Business numbers (대표번호 1588-xxxx) identify a company, not a person.
+/// Landlines used to be listed here; they are personal data when they are
+/// someone's home number and are now positives (see `gen_phone`).
+fn neg_business_number(rng: &mut StdRng) -> String {
+    let p = ["1588", "1577", "1544", "1600", "1644", "1899"][rng.gen_range(0..6)];
+    format!("{p}-{}", digits(rng, 4))
 }
 
 fn neg_account(rng: &mut StdRng) -> String {
@@ -302,7 +359,7 @@ const POSITIVES: [(&str, PiiKind, Gen); 4] = [
 const NEGATIVES: [(&str, Gen); 7] = [
     ("neg_bad_date_rrn", neg_bad_date_rrn),
     ("neg_luhn_fail_card", neg_luhn_fail_card),
-    ("neg_landline", neg_landline),
+    ("neg_business_number", neg_business_number),
     ("neg_account", neg_account),
     ("neg_order_id", neg_order_id),
     ("neg_ref_13_19", neg_ref_13_19),
@@ -347,6 +404,43 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         }
     }
     for _ in 0..per_class {
+        // Account numbers only count next to a banking keyword.
+        const LEADS: [&str; 6] = [
+            "환불 계좌: ",
+            "신한은행 ",
+            "입금 계좌는 ",
+            "이체할 곳 ",
+            "refund to account ",
+            "가상계좌 ",
+        ];
+        let lead = LEADS[rng.gen_range(0..LEADS.len())];
+        let v = neg_account(&mut rng);
+        let (text, at) = wrap(&mut rng, &format!("{lead}{v}"));
+        let at = at + lead.len();
+        out.push(Sample {
+            text,
+            labels: vec![Label {
+                kind: PiiKind::AccountNumber,
+                start: at,
+                end: at + v.len(),
+            }],
+            source: "account",
+        });
+    }
+    for _ in 0..per_class {
+        let (kind, v) = gen_evasion(&mut rng);
+        let (text, at) = wrap(&mut rng, &v);
+        out.push(Sample {
+            text,
+            labels: vec![Label {
+                kind,
+                start: at,
+                end: at + v.len(),
+            }],
+            source: "evasion",
+        });
+    }
+    for _ in 0..per_class {
         // "이름 RRN / 카드 CARD / 연락처 PHONE / EMAIL" in one line, with an
         // account number and amount mixed in as distractors.
         let mut text = String::from("고객 홍길동 ");
@@ -354,7 +448,7 @@ pub fn corpus(seed: u64, per_class: usize) -> Vec<Sample> {
         let parts: [(&str, Option<PiiKind>, Gen); 6] = [
             ("주민번호 ", Some(PiiKind::Rrn), gen_rrn),
             (" 카드 ", Some(PiiKind::CardNumber), gen_card),
-            (" 계좌 ", None, neg_account),
+            (" 계좌 ", Some(PiiKind::AccountNumber), neg_account),
             (" 연락처 ", Some(PiiKind::Phone), gen_phone),
             (" 메일 ", Some(PiiKind::Email), gen_email),
             (" 금액 ", None, neg_misc),
@@ -443,6 +537,8 @@ pub struct Report {
     pub per_kind: BTreeMap<PiiKind, Counts>,
     /// Micro-averaged totals.
     pub total: Counts,
+    /// Recall per generator that has labels (e.g. `evasion`).
+    pub recall_by_source: BTreeMap<&'static str, Counts>,
     /// FP count per generator (where false positives come from).
     pub fp_by_source: BTreeMap<&'static str, usize>,
     /// Up to 3 example errors per (error type, kind, source).
@@ -466,6 +562,7 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
         .map(|k| (*k, Counts::default()))
         .collect();
     let mut fp_by_source = BTreeMap::new();
+    let mut recall_by_source: BTreeMap<&'static str, Counts> = BTreeMap::new();
     let mut examples = Vec::new();
     let mut bytes = 0;
 
@@ -480,10 +577,13 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
                 .iter()
                 .any(|x| x.kind == l.kind && x.start == l.start && x.end == l.end);
             let c = per_kind.get_mut(&l.kind).expect("all kinds present");
+            let rs = recall_by_source.entry(s.source).or_default();
             if hit {
                 c.tp += 1;
+                rs.tp += 1;
             } else {
                 c.fn_ += 1;
+                rs.fn_ += 1;
                 if keep(&examples, "fn", l.kind, s.source) {
                     examples.push(Miss {
                         what: "fn",
@@ -523,6 +623,7 @@ pub fn evaluate(detector: &Detector, corpus: &[Sample]) -> Report {
         bytes,
         per_kind,
         total,
+        recall_by_source,
         fp_by_source,
         examples,
         elapsed,

@@ -1,0 +1,7 @@
+{
+  "default": "redact",
+  "overrides": {
+    "card_number": "partial",
+    "email": "partial"
+  }
+}

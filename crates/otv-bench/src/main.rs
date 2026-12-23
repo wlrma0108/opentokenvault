@@ -28,6 +28,10 @@ fn main() {
     );
     print!("{}", markdown(&r));
     println!("\nthroughput: {:.1} MiB/s ({:?})", r.mib_per_s(), r.elapsed);
+    println!("\nrecall by source:\n");
+    for (src, c) in &r.recall_by_source {
+        println!("- {src}: {:.4} ({}/{})", c.recall(), c.tp, c.tp + c.fn_);
+    }
     println!("\nfalse positives by source: `{:?}`\n", r.fp_by_source);
     for m in &r.examples {
         println!("- {} {:?} [{}] `{}`", m.what, m.kind, m.source, m.snippet);

@@ -6,13 +6,23 @@
 //! |---------------|--------------------------------------------------------------------|
 //! | `Rrn`         | YYMMDD must be a real calendar date, 7th digit must be 1–8          |
 //! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
-//! | `Phone`       | Korean mobile prefix 010/011/016/017/018/019                       |
+//! | `Phone`       | mobile 01x, landline area codes, 070, 050x; landlines need separators |
+//! | `Address`     | 시군구 + 도로명/동 + 번호 required                                  |
+//! | `Name`        | context only (label, honorific/title, age); see `names` module     |
 //! | `Email`       | RFC-lite local@domain.tld                                          |
 //!
 //! Note on RRN checksums: since October 2020 the last six digits of newly
 //! issued 주민등록번호 are random, so the legacy mod-11 checksum is **not**
 //! used as a filter (it would cause false negatives). It is exposed as
 //! [`rrn_legacy_checksum_ok`] for callers that want a confidence signal.
+//!
+//! **Evasion resistance.** Before matching, text is normalized: fullwidth
+//! forms (`９００１０１－…`, `ｈｏｎｇ＠…`) become ASCII, every Unicode dash
+//! (`‐ ‑ ‒ – — ― −`) becomes `-`, exotic spaces become a plain space, and
+//! invisible characters (zero-width space/joiners, soft hyphen, BOM) are
+//! dropped. Findings are mapped back to byte ranges of the *original* text,
+//! so masking also removes the invisible characters inside a match. An LLM
+//! reads `900101–1234567` exactly like `900101-1234567`; so must we.
 //!
 //! The Rust `regex` crate has no look-around, so digit boundaries are
 //! enforced manually: a match that touches another digit is rejected, which
@@ -30,10 +40,21 @@ pub enum PiiKind {
     Rrn,
     /// Payment card primary account number (PAN).
     CardNumber,
-    /// Korean mobile phone number.
+    /// Korean phone number: mobile, landline, internet (070) or 050x.
     Phone,
     /// E-mail address.
     Email,
+    /// Bank account number. Formats differ per bank and overlap with many
+    /// other numbers, so it is only reported next to a context keyword
+    /// (계좌, 입금, 이체, a bank name, "account", ...).
+    AccountNumber,
+    /// Korean road-name or lot-number street address (시군구 + 도로명/동 + 번호).
+    Address,
+    /// Korean personal name. Names have no checksum, so only names in a
+    /// recognisable context are reported: a label before (`성명:`, `예금주`),
+    /// a title or honorific after (`님`, `씨`, `고객`, `과장`), or an age in
+    /// parentheses (`홍길동(45)`). See [`crate::names`].
+    Name,
 }
 
 impl PiiKind {
@@ -44,15 +65,24 @@ impl PiiKind {
             PiiKind::CardNumber => "CARD",
             PiiKind::Phone => "PHONE",
             PiiKind::Email => "EMAIL",
+            PiiKind::AccountNumber => "ACCOUNT",
+            PiiKind::Address => "ADDRESS",
+            PiiKind::Name => "NAME",
         }
     }
 
     /// All kinds in detection-priority order.
-    pub const ALL: [PiiKind; 4] = [
+    ///
+    /// E-mail goes first: an address token such as `01012345678@x.kr` is
+    /// masked whole, instead of masking the digits and leaving `@x.kr`.
+    pub const ALL: [PiiKind; 7] = [
+        PiiKind::Email,
         PiiKind::Rrn,
         PiiKind::CardNumber,
         PiiKind::Phone,
-        PiiKind::Email,
+        PiiKind::AccountNumber,
+        PiiKind::Address,
+        PiiKind::Name,
     ];
 }
 
@@ -70,11 +100,18 @@ pub struct Finding {
 /// Compiled set of detectors. Cheap to share (`&Detector` is `Sync`).
 #[derive(Debug, Clone)]
 pub struct Detector {
-    rrn: Regex,
     card: Regex,
     phone: Regex,
     email: Regex,
+    account_context: Regex,
+    address: Regex,
+    names: crate::names::NameDetector,
+    /// Current calendar year: RRNs with a future birth date are rejected.
+    this_year: u32,
 }
+
+/// Characters before an account-number candidate searched for a keyword.
+const ACCOUNT_CONTEXT_CHARS: usize = 24;
 
 impl Default for Detector {
     fn default() -> Self {
@@ -86,83 +123,306 @@ impl Detector {
     /// Compile the built-in detectors.
     pub fn new() -> Self {
         Self {
-            rrn: Regex::new(r"\d{6}[- ]?\d{7}").expect("valid regex"),
-            card: Regex::new(r"\d+(?:[ -]\d+)*").expect("valid regex"),
-            phone: Regex::new(r"01[016789][- .]?\d{3,4}[- .]?\d{4}").expect("valid regex"),
+            card: Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("valid regex"),
+            // mobile 010-1234-5678 / 01012345678 / +82-10-1234-5678, landline
+            // 02-123-4567 / (031) 123-4567 / +82-2-..., internet phone 070-,
+            // personal "safe numbers" 050x-. A home phone number identifies a
+            // person as much as a mobile one does (개인정보보호법 제2조).
+            phone: Regex::new(
+                r"(?:\+82[- ]?\(?0?|\(?0)(?:1[016789]|2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70|50[2-8])\)?[- .]?[0-9]{3,4}[- .]?[0-9]{4}",
+            )
+            .expect("valid regex"),
             email: Regex::new(
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
             .expect("valid regex"),
+            account_context: Regex::new(
+                // Latin keywords must stand alone: "bank" inside "x@bank.co.kr", our own
+                // "[REDACTED:ACCOUNT]" marker or a "tok_account_…" token is not context.
+                r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
+            )
+            .expect("valid regex"),
+            address: Regex::new(&address_pattern()).expect("valid regex"),
+            names: crate::names::NameDetector::new(),
+            this_year: current_year(),
         }
     }
 
     /// Scan `text` and return non-overlapping findings sorted by position.
     ///
     /// When two candidates overlap, the higher-priority kind wins
-    /// (RRN > card > phone > e-mail).
-    pub fn scan(&self, text: &str) -> Vec<Finding> {
+    /// (e-mail > RRN > card > phone > account).
+    pub fn scan(&self, original: &str) -> Vec<Finding> {
+        let norm = Normalized::new(original);
+        let text: &str = &norm.text;
         let mut accepted: Vec<Finding> = Vec::new();
+        // Cheap prefilters: every detector but e-mail and name needs a digit,
+        // e-mail needs '@', names need Hangul. Most text has none of these.
+        let bytes = text.as_bytes();
+        let has_digit = bytes.iter().any(u8::is_ascii_digit);
+        let has_at = bytes.contains(&b'@');
+        // Hangul syllables U+AC00..U+D7A3 start with UTF-8 lead byte EA..ED
+        let has_hangul = bytes.iter().any(|b| (0xEA..=0xED).contains(b));
+        // Digit-group chains (`1234 5678-9012`), found once and shared by the
+        // RRN, card and account scanners.
+        let chains: Vec<Vec<(usize, usize)>> = if has_digit {
+            self.card
+                .find_iter(text)
+                .map(|c| digit_groups(c.start(), c.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for kind in PiiKind::ALL {
+            let possible = match kind {
+                PiiKind::Email => has_at,
+                PiiKind::Name => has_hangul,
+                _ => has_digit,
+            };
+            if !possible {
+                continue;
+            }
+            if kind == PiiKind::Rrn {
+                self.scan_rrns(text, &chains, &mut accepted);
+                continue;
+            }
             if kind == PiiKind::CardNumber {
-                self.scan_cards(text, &mut accepted);
+                scan_cards(text, &chains, &mut accepted);
+                continue;
+            }
+            if kind == PiiKind::AccountNumber {
+                self.scan_accounts(text, &chains, &mut accepted);
+                continue;
+            }
+            if kind == PiiKind::Name {
+                for (start, end) in self.names.find(text) {
+                    if !accepted.iter().any(|f| f.start < end && start < f.end) {
+                        accepted.push(Finding { kind, start, end });
+                    }
+                }
                 continue;
             }
             let re = match kind {
-                PiiKind::Rrn => &self.rrn,
+                PiiKind::Rrn => unreachable!("handled by scan_rrns"),
                 PiiKind::CardNumber => unreachable!("handled by scan_cards"),
                 PiiKind::Phone => &self.phone,
                 PiiKind::Email => &self.email,
+                PiiKind::AccountNumber => unreachable!("handled by scan_accounts"),
+                PiiKind::Name => unreachable!("handled by names"),
+                PiiKind::Address => &self.address,
             };
-            for m in re.find_iter(text) {
+            // A rejected match restarts one character later (not after the
+            // match), so a greedy false candidate cannot swallow the start of
+            // a real identifier that overlaps it.
+            let mut pos = 0;
+            while let Some(m) = re.find_at(text, pos) {
                 let (start, end) = (m.start(), m.end());
-                if kind != PiiKind::Email && !digit_boundaries(text, start, end) {
-                    continue;
-                }
-                let ok = kind != PiiKind::Rrn || rrn_structure_ok(m.as_str());
-                if ok && !accepted.iter().any(|f| f.start < end && start < f.end) {
+                let ok = (kind == PiiKind::Email || digit_boundaries(text, start, end))
+                    && (kind != PiiKind::Address || address_edges_ok(text, start, end))
+                    && (kind != PiiKind::Phone
+                        || phone_shape_ok(m.as_str()) && !chained(text, start, end))
+                    && !accepted.iter().any(|f| f.start < end && start < f.end);
+                if ok {
                     accepted.push(Finding { kind, start, end });
+                    pos = end;
+                } else {
+                    pos = start + text[start..].chars().next().map_or(1, char::len_utf8);
+                }
+                if pos >= text.len() {
+                    break;
                 }
             }
         }
         accepted.sort_by_key(|f| f.start);
+        for f in &mut accepted {
+            (f.start, f.end) = norm.original_range(f.start, f.end);
+        }
         accepted
     }
 }
 
-impl Detector {
-    /// Card numbers are found by splitting a chain of digit groups
-    /// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
-    /// digits. Working on whole groups avoids two problems of a plain greedy
-    /// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
-    /// reporting a window inside a longer reference number.
-    fn scan_cards(&self, text: &str, accepted: &mut Vec<Finding>) {
-        for chain in self.card.find_iter(text) {
-            let base = chain.start();
-            let mut groups: Vec<(usize, usize)> = Vec::new();
-            let mut cur: Option<usize> = None;
-            for (i, b) in chain.as_str().bytes().enumerate() {
-                match (b.is_ascii_digit(), cur) {
-                    (true, None) => cur = Some(i),
-                    (false, Some(st)) => {
-                        groups.push((base + st, base + i));
-                        cur = None;
-                    }
-                    _ => {}
+/// Map one character to its canonical form for matching.
+/// `None` = drop it (invisible), `Some(c)` = use `c`.
+fn canonical(c: char) -> Option<char> {
+    match c {
+        // invisible: soft hyphen, zero-width space/non-joiner/joiner, word joiner, BOM
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => None,
+        // dashes and minus signs
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' => Some('-'),
+        // no-break, typographic and ideographic spaces
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => Some(' '),
+        // fullwidth ASCII block (digits, letters, @, ., -, +)
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
+        _ => Some(c),
+    }
+}
+
+/// Canonical form of `s` (see module docs). Used by the masker so partial
+/// masking and tokenization see the same value the detector validated.
+pub fn normalize(s: &str) -> String {
+    s.chars().filter_map(canonical).collect()
+}
+
+/// Normalized text plus a byte-offset map back to the original.
+/// Input with nothing to normalize (the common case, Korean text included)
+/// is borrowed as is, with no map.
+struct Normalized<'a> {
+    text: std::borrow::Cow<'a, str>,
+    /// For each byte of `text`: (start, end) byte offsets of the original char.
+    map: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> Normalized<'a> {
+    fn new(original: &'a str) -> Self {
+        if original.is_ascii() || original.chars().all(|c| canonical(c) == Some(c)) {
+            return Self {
+                text: std::borrow::Cow::Borrowed(original),
+                map: None,
+            };
+        }
+        let mut text = String::with_capacity(original.len());
+        let mut map = Vec::with_capacity(original.len());
+        for (i, c) in original.char_indices() {
+            if let Some(n) = canonical(c) {
+                let end = i + c.len_utf8();
+                for _ in 0..n.len_utf8() {
+                    map.push((i, end));
                 }
+                text.push(n);
             }
-            if let Some(st) = cur {
-                groups.push((base + st, chain.end()));
-            }
+        }
+        Self {
+            text: std::borrow::Cow::Owned(text),
+            map: Some(map),
+        }
+    }
+
+    /// Original byte range covering normalized range `[start, end)`.
+    fn original_range(&self, start: usize, end: usize) -> (usize, usize) {
+        match &self.map {
+            Some(m) => (m[start].0, m[end - 1].1),
+            None => (start, end),
+        }
+    }
+}
+
+impl Detector {
+    /// A banking keyword must appear within [`ACCOUNT_CONTEXT_CHARS`]
+    /// characters before the candidate, with no other number (or masking
+    /// marker) in between, so the keyword belongs to *this* number. The cut
+    /// also keeps masking idempotent: a marker never lends context.
+    fn has_account_context(&self, text: &str, start: usize) -> bool {
+        let before = &text[..start];
+        let from = before
+            .char_indices()
+            .rev()
+            .nth(ACCOUNT_CONTEXT_CHARS - 1)
+            .map_or(0, |(i, _)| i);
+        let window = &before[from..];
+        let window = match window.rfind(|c: char| c.is_ascii_digit() || c == ']') {
+            Some(i) => &window[i + 1..],
+            None => window,
+        };
+        self.account_context.is_match(window)
+    }
+
+    /// Account numbers: within a chain of dash-separated digit groups, take
+    /// the longest run of 1–4 whole groups with 10–14 digits that does not
+    /// overlap an earlier finding and has banking context right before it.
+    /// Whole groups only, so a digit is never split from its neighbours.
+    fn scan_accounts(
+        &self,
+        text: &str,
+        chains: &[Vec<(usize, usize)>],
+        accepted: &mut Vec<Finding>,
+    ) {
+        // account numbers are dash-separated only: split chains at spaces
+        let bytes = text.as_bytes();
+        let runs = chains
+            .iter()
+            .flat_map(|c| c.split_inclusive(|g| bytes.get(g.1) == Some(&b' ')));
+        for groups in runs {
             let mut i = 0;
             while i < groups.len() {
-                i = match first_card_from(text, &groups, i, accepted) {
-                    Some((j, f)) => {
-                        accepted.push(f);
-                        j + 1
+                let mut best = None;
+                let mut n = 0;
+                for (j, g) in groups.iter().enumerate().skip(i).take(4) {
+                    n += g.1 - g.0;
+                    if n > 14 {
+                        break;
                     }
-                    None => i + 1,
-                };
+                    let (start, end) = (groups[i].0, g.1);
+                    if accepted.iter().any(|f| f.start < end && start < f.end) {
+                        break;
+                    }
+                    if n >= 10 {
+                        best = Some((j, start, end));
+                    }
+                }
+                match best {
+                    Some((j, start, end)) if self.has_account_context(text, start) => {
+                        accepted.push(Finding {
+                            kind: PiiKind::AccountNumber,
+                            start,
+                            end,
+                        });
+                        i = j + 1;
+                    }
+                    _ => i += 1,
+                }
             }
+        }
+    }
+
+    /// RRNs are one 13-digit group or a 6-digit group followed by a
+    /// 7-digit group after one `-` or space (`900101-1234567`), taken from
+    /// the shared digit chains: the same as matching `[0-9]{6}[- ]?[0-9]{7}`
+    /// with digit boundaries, without another pass over the text.
+    fn scan_rrns(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+        for groups in chains {
+            let mut i = 0;
+            while i < groups.len() {
+                let g = groups[i];
+                let cand = match (g.1 - g.0, groups.get(i + 1)) {
+                    (13, _) => Some((g.0, g.1, i)),
+                    (6, Some(h)) if h.1 - h.0 == 7 && h.0 == g.1 + 1 => Some((g.0, h.1, i + 1)),
+                    _ => None,
+                };
+                match cand {
+                    Some((start, end, j))
+                        if rrn_plausible(&text[start..end], self.this_year)
+                            && !accepted.iter().any(|f| f.start < end && start < f.end) =>
+                    {
+                        accepted.push(Finding {
+                            kind: PiiKind::Rrn,
+                            start,
+                            end,
+                        });
+                        i = j + 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+    }
+}
+
+/// Card numbers are found by splitting a chain of digit groups
+/// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
+/// digits. Working on whole groups avoids two problems of a plain greedy
+/// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
+/// reporting a window inside a longer reference number.
+fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Vec<Finding>) {
+    for groups in chains {
+        let mut i = 0;
+        while i < groups.len() {
+            i = match first_card_from(text, groups, i, accepted) {
+                Some((j, f)) => {
+                    accepted.push(f);
+                    j + 1
+                }
+                None => i + 1,
+            };
         }
     }
 }
@@ -182,7 +442,7 @@ fn first_card_from(
             return None;
         }
         let (start, end) = (groups[i].0, g.1);
-        if ndigits >= 13
+        if ndigits >= 12
             && card_layout_ok(&groups[i..=j])
             && card_ok(&text[start..end])
             && !accepted.iter().any(|f| f.start < end && start < f.end)
@@ -200,17 +460,137 @@ fn first_card_from(
     None
 }
 
-fn digit_boundaries(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].chars().next_back();
-    let after = text[end..].chars().next();
-    !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+/// Byte ranges (offset by `base`) of the digit runs in `chain`.
+fn digit_groups(base: usize, chain: &str) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut cur: Option<usize> = None;
+    for (i, b) in chain.bytes().enumerate() {
+        match (b.is_ascii_digit(), cur) {
+            (true, None) => cur = Some(i),
+            (false, Some(st)) => {
+                groups.push((base + st, base + i));
+                cur = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = cur {
+        groups.push((base + st, base + chain.len()));
+    }
+    groups
 }
 
-fn digits(s: &str) -> Vec<u8> {
-    s.bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| b - b'0')
-        .collect()
+/// Province / metropolitan city names, long and short forms.
+const SIDO: &str = "서울특별시|부산광역시|대구광역시|인천광역시|광주광역시|대전광역시|울산광역시|세종특별자치시|\
+경기도|강원특별자치도|강원도|충청북도|충청남도|전북특별자치도|전라북도|전라남도|경상북도|경상남도|제주특별자치도|제주도|\
+서울시|부산시|대구시|인천시|광주시|대전시|울산시|세종시|서울|부산|대구|인천|광주|대전|울산|세종|\
+경기|강원|충북|충남|전북|전남|경북|경남|제주";
+
+/// Korean street address: `[시도] 시군구 [구] (도로명 건물번호 | 동/리 지번)
+/// [동·호] [(참고항목)]`. A 시군구 *and* a number are required, so place
+/// names alone (`서울`, `강남구 일대`) are not reported.
+fn address_pattern() -> String {
+    // one-syllable stems exist only for 중구, 동구, 서구, 남구, 북구
+    let sgg = r"(?:[가-힣]{2,4}(?:시|군|구)|[중동서남북]구)(?: [가-힣]{2,4}구)?";
+    let road = r"[가-힣A-Za-z0-9·]{1,12}(?:로|길)(?: ?[0-9]{1,4}번?(?:길|가))?";
+    let lot = r"[가-힣0-9]{1,8}(?:동|읍|면|리|가)";
+    let num = r" ?(?:지하 ?)?[0-9]{1,5}(?:-[0-9]{1,5})?(?:번지)?";
+    let detail = r"(?:,? ?[0-9]{1,5}동)?(?:,? ?[0-9]{1,5}호)?(?: ?\([가-힣0-9,· ]{1,20}\))?";
+    format!(
+        r"(?:(?:{SIDO}) )?{sgg} (?:{road}|{lot}(?: {road})?){num}{detail}|(?:{SIDO}) (?:{road}){num}{detail}"
+    )
+}
+
+/// An address must not start in the middle of a Hangul word, and its
+/// number must not be a quantity (`사고로 16명`, `대로 7점`).
+fn address_edges_ok(text: &str, start: usize, end: usize) -> bool {
+    let starts_word = !text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| ('가'..='힣').contains(&c));
+    let unit = text[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| "점분명개세년월일원회차배초%위등대권편".contains(c));
+    starts_word && !unit
+}
+
+/// Separator check for phone numbers: undashed landlines (`0212345678`)
+/// look like any other 9-10 digit number, so only mobile numbers may be
+/// written without separators.
+fn phone_shape_ok(s: &str) -> bool {
+    let rest = s.strip_prefix("+82").unwrap_or(s);
+    let rest = rest.trim_start_matches([' ', '-', '(']);
+    let rest = rest.strip_prefix('0').unwrap_or(rest);
+    rest.starts_with('1') || s.contains(['-', ' ', '.', ')'])
+}
+
+/// True if `[start, end)` is glued to more digit groups by a separator
+/// (`4111-0508-3809-0366`): then it is part of a longer number, not a phone.
+fn chained(text: &str, start: usize, end: usize) -> bool {
+    let mut before = text[..start].chars().rev();
+    let mut after = text[end..].chars();
+    let sep = |c: Option<char>| matches!(c, Some('-' | '.'));
+    // `]` / `[` = a masking marker that replaced digits, so masking stays idempotent
+    let digit_before = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == ']');
+    let digit_after = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '[');
+    (sep(before.next()) && digit_before(before.next()))
+        || (sep(after.next()) && digit_after(after.next()))
+}
+
+fn current_year() -> u32 {
+    u32::try_from(time::OffsetDateTime::now_utc().year()).unwrap_or(2026)
+}
+
+/// [`rrn_structure_ok`] plus: the birth date must not lie in the future.
+/// `4709227397942` (a 13-digit Visa number) reads as a 2047 birth date.
+fn rrn_plausible(s: &str, this_year: u32) -> bool {
+    if !rrn_structure_ok(s) {
+        return false;
+    }
+    let d = digits(s);
+    let yy = (d[0] * 10 + d[1]) as u32;
+    !matches!(d[6], 3 | 4 | 7 | 8) || 2000 + yy <= this_year
+}
+
+fn digit_boundaries(text: &str, start: usize, end: usize) -> bool {
+    // Only a digit touching a digit glues two numbers together; a match that
+    // starts with "+" (as in "+82") is delimited by the "+" itself.
+    let m = &text[start..end];
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let glued_before =
+        m.starts_with(|c: char| c.is_ascii_digit()) && before.is_some_and(|c| c.is_ascii_digit());
+    let glued_after =
+        m.ends_with(|c: char| c.is_ascii_digit()) && after.is_some_and(|c| c.is_ascii_digit());
+    !glued_before && !glued_after
+}
+
+/// Up to 32 digit values of `s`, on the stack (the validators only accept
+/// 12–19 digits, so a longer run is simply "too long", never truncated into
+/// a valid length: 33+ digits keep `len() == 32`, which no check accepts).
+struct Digits {
+    buf: [u8; 32],
+    n: usize,
+}
+
+impl std::ops::Deref for Digits {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.n]
+    }
+}
+
+fn digits(s: &str) -> Digits {
+    let mut d = Digits { buf: [0; 32], n: 0 };
+    for b in s.bytes().filter(u8::is_ascii_digit) {
+        if d.n == d.buf.len() {
+            break;
+        }
+        d.buf[d.n] = b - b'0';
+        d.n += 1;
+    }
+    d
 }
 
 /// Structural RRN validation: real birth date and a valid 7th (sex/century) digit.
@@ -232,7 +612,7 @@ pub fn rrn_structure_ok(s: &str) -> bool {
         return false; // born before 1900: not a realistic live identifier
     }
     let year = century + yy;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match mm {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -274,7 +654,7 @@ pub fn luhn_ok(d: &[u8]) -> bool {
             }
         })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Separated card numbers are printed in a small set of layouts
@@ -282,9 +662,15 @@ pub fn luhn_ok(d: &[u8]) -> bool {
 /// `YYMMDD-NNNNNNN` (RRN shape) or `NNN-NNN-NNNNNN` (bank account) are
 /// rejected even if the digits happen to pass Luhn.
 fn card_layout_ok(groups: &[(usize, usize)]) -> bool {
-    let sizes: Vec<usize> = groups.iter().map(|g| g.1 - g.0).collect();
+    if groups.len() > 5 {
+        return false;
+    }
+    let mut buf = [0usize; 5];
+    for (b, g) in buf.iter_mut().zip(groups) {
+        *b = g.1 - g.0;
+    }
     matches!(
-        sizes.as_slice(),
+        &buf[..groups.len()],
         [_] | [4, 4, 4, 4]
             | [4, 4, 4, 4, 3]
             | [4, 6, 5]
@@ -300,28 +686,33 @@ fn card_layout_ok(groups: &[(usize, usize)]) -> bool {
 fn iin_ok(d: &[u8]) -> bool {
     let n = d.len();
     let p = |k: usize| d.iter().take(k).fold(0u32, |a, &x| a * 10 + x as u32);
-    match d[0] {
-        4 => matches!(n, 13 | 16 | 19),                // Visa
-        5 => (51..=55).contains(&p(2)) && n == 16,     // Mastercard
-        2 => (2221..=2720).contains(&p(4)) && n == 16, // Mastercard 2-series
-        3 => match p(2) {
-            34 | 37 => n == 15,                                            // Amex
-            35 => (3528..=3589).contains(&p(4)) && (16..=19).contains(&n), // JCB
-            30 | 36 | 38 | 39 => (14..=19).contains(&n),                   // Diners
+    // Maestro: 12-19 digits on its own prefixes
+    let maestro = matches!(p(4), 5018 | 5020 | 5038 | 5893 | 6304 | 6759 | 6761..=6763)
+        && (12..=19).contains(&n);
+    maestro
+        || match d[0] {
+            1 => p(4) == 1800 && n == 15,              // JCB (legacy)
+            4 => matches!(n, 13 | 16 | 19),            // Visa
+            5 => (51..=55).contains(&p(2)) && n == 16, // Mastercard
+            2 => (2221..=2720).contains(&p(4)) && n == 16 || p(4) == 2131 && n == 15, // MC 2-series, JCB (legacy)
+            3 => match p(2) {
+                34 | 37 => n == 15,                                            // Amex
+                35 => (3528..=3589).contains(&p(4)) && (16..=19).contains(&n), // JCB
+                30 | 36 | 38 | 39 => (14..=19).contains(&n),                   // Diners
+                _ => false,
+            },
+            6 => {
+                (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3))) && (16..=19).contains(&n) // Discover
+                    || p(2) == 62 && (16..=19).contains(&n) // UnionPay
+            }
+            9 => n == 16, // KR domestic
             _ => false,
-        },
-        6 => {
-            (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3))) && (16..=19).contains(&n) // Discover
-                || p(2) == 62 && (16..=19).contains(&n) // UnionPay
         }
-        9 => n == 16, // KR domestic
-        _ => false,
-    }
 }
 
 fn card_ok(s: &str) -> bool {
     let d = digits(s);
-    (13..=19).contains(&d.len()) && iin_ok(&d) && luhn_ok(&d)
+    (12..=19).contains(&d.len()) && iin_ok(&d) && luhn_ok(&d)
 }
 
 #[cfg(test)]
@@ -378,6 +769,70 @@ mod tests {
         // Amex grouping and Mastercard 2-series
         assert_eq!(kinds("3782 822463 10005"), vec![PiiKind::CardNumber]);
         assert_eq!(kinds("2221000000000009"), vec![PiiKind::CardNumber]);
+    }
+
+    #[test]
+    fn unicode_evasions_are_detected_on_original_spans() {
+        let d = Detector::new();
+        // en dash, fullwidth digits + fullwidth hyphen, zero-width space inside
+        for text in [
+            "주민번호 900101\u{2013}1234567 입니다",
+            "주민번호 ９００１０１－１２３４５６７ 입니다",
+            "주민번호 9001\u{200B}01-1234567 입니다",
+        ] {
+            let f = d.scan(text);
+            assert_eq!(f.len(), 1, "{text:?}");
+            assert_eq!(f[0].kind, PiiKind::Rrn);
+            let hit = &text[f[0].start..f[0].end];
+            assert!(hit.starts_with('9') || hit.starts_with('９'), "{hit:?}");
+            assert!(text[f[0].end..].starts_with(" 입니다"));
+        }
+        assert_eq!(
+            kinds("카드 4111\u{00A0}1111\u{00A0}1111\u{00A0}1111"),
+            vec![PiiKind::CardNumber]
+        );
+        assert_eq!(
+            kinds("ｈｏｎｇ＠ｂａｎｋ．ｃｏ．ｋｒ"),
+            vec![PiiKind::Email]
+        );
+    }
+
+    #[test]
+    fn account_numbers_need_context() {
+        assert_eq!(
+            kinds("환불 계좌: 110-123-456789"),
+            vec![PiiKind::AccountNumber]
+        );
+        assert_eq!(
+            kinds("국민은행 123456-01-234567 로 입금"),
+            vec![PiiKind::AccountNumber]
+        );
+        assert_eq!(
+            kinds("refund to account 3333012345678"),
+            vec![PiiKind::AccountNumber]
+        );
+        // same digits without any banking keyword nearby: not reported
+        assert!(kinds("주문번호 110-123-456789").is_empty());
+        // keyword too far away (more than 24 chars before)
+        assert!(
+            kinds("계좌 관련 문의는 고객센터로 부탁드리며 참고번호는 110-123-456789").is_empty()
+        );
+        // a phone number next to a keyword stays a phone number
+        assert_eq!(kinds("입금 확인 연락 010-1234-5678"), vec![PiiKind::Phone]);
+        // "bank" inside an e-mail domain is not banking context
+        assert_eq!(kinds("kim@bank.co.kr 20261214150203"), vec![PiiKind::Email]);
+    }
+
+    #[test]
+    fn international_phone_format() {
+        for p in [
+            "+82-10-1234-5678",
+            "+82 10 1234 5678",
+            "+821012345678",
+            "+82 010-1234-5678",
+        ] {
+            assert_eq!(kinds(p), vec![PiiKind::Phone], "{p}");
+        }
     }
 
     #[test]

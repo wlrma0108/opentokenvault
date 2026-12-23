@@ -28,6 +28,26 @@ jobs:
       - name: Detection benchmark
         run: cargo run --release -q -p otv-bench >> "$GITHUB_STEP_SUMMARY"
 
+  external-eval:
+    # Third-party data (KLUE-NER, NSMC, Faker ko_KR); see bench/external.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release -q -p otv-bench
+      - name: Evaluate on blind set
+        working-directory: bench/external
+        run: |
+          pip install -q faker==40.69.0
+          ./fetch.sh
+          python build_sets.py blind2
+          python evaluate.py blind2 --systems otv --label ci
+          python check_floors.py out/blind2/results-ci.json
+
   audit:
     runs-on: ubuntu-latest
     steps:
@@ -35,3 +55,28 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  container:
+    # Build the image and prove it runs as nonroot with a writable audit
+    # volume, answers its health check, and masks a request end to end.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t otv-proxy:ci .
+      - name: Smoke test
+        run: |
+          docker network create otv
+          docker run -d --name upstream --network otv --entrypoint /usr/local/bin/otv-proxy otv-proxy:ci echo-upstream --listen 0.0.0.0:9999
+          docker volume create otv-audit
+          docker run -d --name proxy --network otv -p 8080:8080 -v otv-audit:/data -e OTV_UPSTREAM=http://upstream:9999 otv-proxy:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8080/_otv/healthz && break; sleep 1; done
+          out=$(curl -fsS localhost:8080/v1/x -H 'content-type: application/json' -d '{"m":"900101-1234567"}')
+          echo "$out"
+          echo "$out" | grep -q 'REDACTED:RRN'
+          ! echo "$out" | grep -q '900101-1234567'
+          curl -fsS localhost:8080/_otv/metrics | grep 'otv_masked_total{kind="rrn"} 1'
+          docker exec proxy /usr/local/bin/otv-proxy health
+          docker stop -t 10 proxy   # SIGTERM -> graceful drain
+          docker run --rm -v otv-audit:/data --entrypoint /usr/local/bin/otv-proxy otv-proxy:ci verify-audit /data/otv-audit.jsonl
+      - if: failure()
+        run: docker logs proxy || true

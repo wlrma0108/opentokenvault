@@ -71,8 +71,16 @@ pub type MaskStats = BTreeMap<PiiKind, usize>;
 
 /// Error constructing a [`Masker`].
 #[derive(Debug, thiserror::Error)]
-#[error("policy uses tokenize mode but no vault was configured")]
-pub struct MissingVault;
+pub enum PolicyError {
+    /// The policy tokenizes but no vault was given.
+    #[error("policy uses tokenize mode but no vault was configured")]
+    MissingVault,
+    /// `partial` for 주민등록번호 keeps birth date and sex (`900101-1******`).
+    /// That is still personal data and part of a 고유식별정보, so it is not
+    /// allowed for egress.
+    #[error("partial masking is not allowed for RRN: birth date and sex digit would remain; use redact or tokenize")]
+    RrnPartial,
+}
 
 /// Applies a [`Policy`] using a [`Detector`] (and optionally a [`Vault`]).
 pub struct Masker {
@@ -82,10 +90,14 @@ pub struct Masker {
 }
 
 impl Masker {
-    /// Build a masker. Fails if the policy tokenizes but no vault is given.
-    pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, MissingVault> {
+    /// Build a masker. Fails if the policy tokenizes but no vault is given,
+    /// or asks for partial masking of RRNs.
+    pub fn new(policy: Policy, vault: Option<Arc<Vault>>) -> Result<Self, PolicyError> {
         if policy.needs_vault() && vault.is_none() {
-            return Err(MissingVault);
+            return Err(PolicyError::MissingVault);
+        }
+        if policy.mode_for(PiiKind::Rrn) == MaskMode::Partial {
+            return Err(PolicyError::RrnPartial);
         }
         Ok(Self {
             detector: Detector::new(),
@@ -109,7 +121,8 @@ impl Masker {
         let mut last = 0;
         for f in findings {
             out.push_str(&text[last..f.start]);
-            out.push_str(&self.replace(f.kind, &text[f.start..f.end]));
+            let raw = crate::detect::normalize(&text[f.start..f.end]);
+            out.push_str(&self.replace(f.kind, &raw));
             *stats.entry(f.kind).or_default() += 1;
             last = f.end;
         }
@@ -117,17 +130,38 @@ impl Masker {
         out
     }
 
-    /// Mask every string value (recursively) in a JSON document in place.
-    /// Object keys are left untouched.
+    /// Mask a JSON document in place, recursively:
+    ///
+    /// * string values;
+    /// * **object keys** (`{"900101-1234567": {...}}` must not leak either);
+    ///   if two masked keys collide, later ones get a `#2`, `#3` … suffix so
+    ///   no entry is silently dropped;
+    /// * **numbers** that contain an identifier (a card number sent as
+    ///   `4111111111111111` rather than `"4111…"`): the number is replaced by
+    ///   the masked string, so the type changes from number to string.
     pub fn mask_json(&self, value: &mut Value, stats: &mut MaskStats) {
         match value {
             Value::String(s) => {
                 let masked = self.mask_text(s, stats);
                 *s = masked;
             }
+            Value::Number(n) => {
+                let text = n.to_string();
+                let masked = self.mask_text(&text, stats);
+                if masked != text {
+                    *value = Value::String(masked);
+                }
+            }
             Value::Array(items) => items.iter_mut().for_each(|v| self.mask_json(v, stats)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.mask_json(v, stats)),
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::Object(map) => {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    self.mask_json(&mut v, stats);
+                    let key = self.mask_text(&k, stats);
+                    insert_unique(map, key, v);
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
         }
     }
 
@@ -143,21 +177,39 @@ impl Masker {
     }
 }
 
+/// Insert under `key`, or `key#2`, `key#3` … if masking made it collide.
+pub(crate) fn insert_unique(map: &mut serde_json::Map<String, Value>, key: String, v: Value) {
+    let mut unique = key.clone();
+    let mut i = 2;
+    while map.contains_key(&unique) {
+        unique = format!("{key}#{i}");
+        i += 1;
+    }
+    map.insert(unique, v);
+}
+
 /// Canonical form used for tokenization so `4111-1111-…` and `4111 1111 …`
 /// map to the same token.
 fn normalize(kind: PiiKind, raw: &str) -> String {
     match kind {
         PiiKind::Email => raw.to_ascii_lowercase(),
+        PiiKind::Name | PiiKind::Address => raw.split_whitespace().collect::<Vec<_>>().join(" "),
         _ => raw.chars().filter(char::is_ascii_digit).collect(),
     }
 }
 
 fn partial(kind: PiiKind, raw: &str) -> String {
     match kind {
-        // 900101-1****** : keep birth date + sex digit (common KR display format)
-        PiiKind::Rrn => mask_digits_after(raw, 7),
+        // Unreachable through `Masker::new` (RRN partial is rejected); kept
+        // total so the function stays safe if called directly.
+        PiiKind::Rrn => mask_digits_after(raw, 0),
         // keep last 4 digits only (PCI DSS allows BIN+last4, we keep less)
         PiiKind::CardNumber => {
+            let total = raw.chars().filter(char::is_ascii_digit).count();
+            mask_digits_where(raw, |i| i < total.saturating_sub(4))
+        }
+        // ***-***-**6789
+        PiiKind::AccountNumber => {
             let total = raw.chars().filter(char::is_ascii_digit).count();
             mask_digits_where(raw, |i| i < total.saturating_sub(4))
         }
@@ -174,6 +226,21 @@ fn partial(kind: PiiKind, raw: &str) -> String {
             }
             None => "[REDACTED:EMAIL]".into(),
         },
+        // 홍** : surname only
+        PiiKind::Name => {
+            let mut it = raw.chars();
+            let first: String = it.next().into_iter().collect();
+            format!("{first}{}", "*".repeat(it.count()))
+        }
+        // 서울특별시 강남구 *** : keep the first two words (시도, 시군구)
+        PiiKind::Address => {
+            let kept: Vec<&str> = raw
+                .split_whitespace()
+                .take(2)
+                .take_while(|w| w.ends_with(['시', '도', '군', '구']) || w.chars().count() == 2)
+                .collect();
+            format!("{} ***", kept.join(" "))
+        }
     }
 }
 
@@ -223,11 +290,17 @@ mod tests {
 
     #[test]
     fn partial_masking_formats() {
-        let m = Masker::new(Policy::uniform(MaskMode::Partial), None).unwrap();
+        assert!(matches!(
+            Masker::new(Policy::uniform(MaskMode::Partial), None),
+            Err(PolicyError::RrnPartial)
+        ));
+        let mut policy = Policy::uniform(MaskMode::Partial);
+        policy.overrides.insert(PiiKind::Rrn, MaskMode::Redact);
+        let m = Masker::new(policy, None).unwrap();
         let out = m.mask_text(SAMPLE, &mut MaskStats::new());
         assert_eq!(
             out,
-            "고객 홍길동 900101-1******, 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
+            "고객 홍길동 [REDACTED:RRN], 카드 ****-****-****-1111, 010-****-5678, h***@bank.co.kr"
         );
     }
 
@@ -258,7 +331,9 @@ mod tests {
             "model": "some-llm",
             "messages": [{"role": "user", "content": SAMPLE}],
             "metadata": {"n": 3, "tags": ["010-9999-8888"]},
-            "900101-1234567": true
+            "900101-1234567": true,
+            "800101-2234567": false,
+            "pan_as_number": 4111111111111111u64
         });
         let mut st = MaskStats::new();
         m.mask_json(&mut doc, &mut st);
@@ -267,5 +342,20 @@ mod tests {
         assert!(!s.contains("010-9999-8888"));
         assert_eq!(doc["metadata"]["n"], 3);
         assert_eq!(st[&PiiKind::Phone], 2);
+        assert!(
+            !s.contains("900101") && !s.contains("800101"),
+            "keys must be masked: {s}"
+        );
+        let mut both = [
+            doc["[REDACTED:RRN]"].as_bool(),
+            doc["[REDACTED:RRN]#2"].as_bool(),
+        ];
+        both.sort();
+        assert_eq!(
+            both,
+            [Some(false), Some(true)],
+            "colliding keys are kept, not dropped"
+        );
+        assert_eq!(doc["pan_as_number"], "[REDACTED:CARD]");
     }
 }
