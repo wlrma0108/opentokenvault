@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.89-slim AS build
+FROM rust:1.100-slim AS build
 WORKDIR /src
 # Build dependencies first so source edits do not recompile the world.
 COPY Cargo.toml Cargo.lock ./
