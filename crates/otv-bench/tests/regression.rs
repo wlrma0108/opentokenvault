@@ -22,7 +22,7 @@ fn precision_and_recall_floors() {
     for src in [
         "neg_bad_date_rrn",
         "neg_luhn_fail_card",
-        "neg_landline",
+        "neg_business_number",
         "neg_account",
         "neg_order_id",
         "neg_misc",

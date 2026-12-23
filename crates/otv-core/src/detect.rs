@@ -6,7 +6,9 @@
 //! |---------------|--------------------------------------------------------------------|
 //! | `Rrn`         | YYMMDD must be a real calendar date, 7th digit must be 1–8          |
 //! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
-//! | `Phone`       | Korean mobile prefix 010/011/016/017/018/019                       |
+//! | `Phone`       | mobile 01x, landline area codes, 070, 050x; landlines need separators |
+//! | `Address`     | 시군구 + 도로명/동 + 번호 required                                  |
+//! | `Name`        | context only (label, honorific/title, age); see `names` module     |
 //! | `Email`       | RFC-lite local@domain.tld                                          |
 //!
 //! Note on RRN checksums: since October 2020 the last six digits of newly
@@ -38,7 +40,7 @@ pub enum PiiKind {
     Rrn,
     /// Payment card primary account number (PAN).
     CardNumber,
-    /// Korean mobile phone number.
+    /// Korean phone number: mobile, landline, internet (070) or 050x.
     Phone,
     /// E-mail address.
     Email,
@@ -46,6 +48,13 @@ pub enum PiiKind {
     /// other numbers, so it is only reported next to a context keyword
     /// (계좌, 입금, 이체, a bank name, "account", ...).
     AccountNumber,
+    /// Korean road-name or lot-number street address (시군구 + 도로명/동 + 번호).
+    Address,
+    /// Korean personal name. Names have no checksum, so only names in a
+    /// recognisable context are reported: a label before (`성명:`, `예금주`),
+    /// a title or honorific after (`님`, `씨`, `고객`, `과장`), or an age in
+    /// parentheses (`홍길동(45)`). See [`crate::names`].
+    Name,
 }
 
 impl PiiKind {
@@ -57,6 +66,8 @@ impl PiiKind {
             PiiKind::Phone => "PHONE",
             PiiKind::Email => "EMAIL",
             PiiKind::AccountNumber => "ACCOUNT",
+            PiiKind::Address => "ADDRESS",
+            PiiKind::Name => "NAME",
         }
     }
 
@@ -64,12 +75,14 @@ impl PiiKind {
     ///
     /// E-mail goes first: an address token such as `01012345678@x.kr` is
     /// masked whole, instead of masking the digits and leaving `@x.kr`.
-    pub const ALL: [PiiKind; 5] = [
+    pub const ALL: [PiiKind; 7] = [
         PiiKind::Email,
         PiiKind::Rrn,
         PiiKind::CardNumber,
         PiiKind::Phone,
         PiiKind::AccountNumber,
+        PiiKind::Address,
+        PiiKind::Name,
     ];
 }
 
@@ -93,6 +106,10 @@ pub struct Detector {
     email: Regex,
     account: Regex,
     account_context: Regex,
+    address: Regex,
+    names: crate::names::NameDetector,
+    /// Current calendar year: RRNs with a future birth date are rejected.
+    this_year: u32,
 }
 
 /// Characters before an account-number candidate searched for a keyword.
@@ -110,9 +127,14 @@ impl Detector {
         Self {
             rrn: Regex::new(r"[0-9]{6}[- ]?[0-9]{7}").expect("valid regex"),
             card: Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("valid regex"),
-            // 010-1234-5678, 01012345678, +82-10-1234-5678, +82 010 1234 5678
-            phone: Regex::new(r"(?:\+82[- ]?0?|0)1[016789][- .]?[0-9]{3,4}[- .]?[0-9]{4}")
-                .expect("valid regex"),
+            // mobile 010-1234-5678 / 01012345678 / +82-10-1234-5678, landline
+            // 02-123-4567 / (031) 123-4567 / +82-2-..., internet phone 070-,
+            // personal "safe numbers" 050x-. A home phone number identifies a
+            // person as much as a mobile one does (개인정보보호법 제2조).
+            phone: Regex::new(
+                r"(?:\+82[- ]?\(?0?|\(?0)(?:1[016789]|2|3[1-3]|4[1-4]|5[1-5]|6[1-4]|70|50[2-8])\)?[- .]?[0-9]{3,4}[- .]?[0-9]{4}",
+            )
+            .expect("valid regex"),
             email: Regex::new(
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
@@ -127,6 +149,9 @@ impl Detector {
                 r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
             )
             .expect("valid regex"),
+            address: Regex::new(&address_pattern()).expect("valid regex"),
+            names: crate::names::NameDetector::new(),
+            this_year: current_year(),
         }
     }
 
@@ -147,12 +172,22 @@ impl Detector {
                 self.scan_accounts(text, &mut accepted);
                 continue;
             }
+            if kind == PiiKind::Name {
+                for (start, end) in self.names.find(text) {
+                    if !accepted.iter().any(|f| f.start < end && start < f.end) {
+                        accepted.push(Finding { kind, start, end });
+                    }
+                }
+                continue;
+            }
             let re = match kind {
                 PiiKind::Rrn => &self.rrn,
                 PiiKind::CardNumber => unreachable!("handled by scan_cards"),
                 PiiKind::Phone => &self.phone,
                 PiiKind::Email => &self.email,
                 PiiKind::AccountNumber => unreachable!("handled by scan_accounts"),
+                PiiKind::Name => unreachable!("handled by names"),
+                PiiKind::Address => &self.address,
             };
             // A rejected match restarts one character later (not after the
             // match), so a greedy false candidate cannot swallow the start of
@@ -161,7 +196,10 @@ impl Detector {
             while let Some(m) = re.find_at(text, pos) {
                 let (start, end) = (m.start(), m.end());
                 let ok = (kind == PiiKind::Email || digit_boundaries(text, start, end))
-                    && (kind != PiiKind::Rrn || rrn_structure_ok(m.as_str()))
+                    && (kind != PiiKind::Address || address_edges_ok(text, start, end))
+                    && (kind != PiiKind::Rrn || rrn_plausible(m.as_str(), self.this_year))
+                    && (kind != PiiKind::Phone
+                        || phone_shape_ok(m.as_str()) && !chained(text, start, end))
                     && !accepted.iter().any(|f| f.start < end && start < f.end);
                 if ok {
                     accepted.push(Finding { kind, start, end });
@@ -343,7 +381,7 @@ fn first_card_from(
             return None;
         }
         let (start, end) = (groups[i].0, g.1);
-        if ndigits >= 13
+        if ndigits >= 12
             && card_layout_ok(&groups[i..=j])
             && card_ok(&text[start..end])
             && !accepted.iter().any(|f| f.start < end && start < f.end)
@@ -379,6 +417,79 @@ fn digit_groups(base: usize, chain: &str) -> Vec<(usize, usize)> {
         groups.push((base + st, base + chain.len()));
     }
     groups
+}
+
+/// Province / metropolitan city names, long and short forms.
+const SIDO: &str = "서울특별시|부산광역시|대구광역시|인천광역시|광주광역시|대전광역시|울산광역시|세종특별자치시|\
+경기도|강원특별자치도|강원도|충청북도|충청남도|전북특별자치도|전라북도|전라남도|경상북도|경상남도|제주특별자치도|제주도|\
+서울시|부산시|대구시|인천시|광주시|대전시|울산시|세종시|서울|부산|대구|인천|광주|대전|울산|세종|\
+경기|강원|충북|충남|전북|전남|경북|경남|제주";
+
+/// Korean street address: `[시도] 시군구 [구] (도로명 건물번호 | 동/리 지번)
+/// [동·호] [(참고항목)]`. A 시군구 *and* a number are required, so place
+/// names alone (`서울`, `강남구 일대`) are not reported.
+fn address_pattern() -> String {
+    // one-syllable stems exist only for 중구, 동구, 서구, 남구, 북구
+    let sgg = r"(?:[가-힣]{2,4}(?:시|군|구)|[중동서남북]구)(?: [가-힣]{2,4}구)?";
+    let road = r"[가-힣A-Za-z0-9·]{1,12}(?:로|길)(?: ?[0-9]{1,4}번?(?:길|가))?";
+    let lot = r"[가-힣0-9]{1,8}(?:동|읍|면|리|가)";
+    let num = r" ?(?:지하 ?)?[0-9]{1,5}(?:-[0-9]{1,5})?(?:번지)?";
+    let detail = r"(?:,? ?[0-9]{1,5}동)?(?:,? ?[0-9]{1,5}호)?(?: ?\([가-힣0-9,· ]{1,20}\))?";
+    format!(
+        r"(?:(?:{SIDO}) )?{sgg} (?:{road}|{lot}(?: {road})?){num}{detail}|(?:{SIDO}) (?:{road}){num}{detail}"
+    )
+}
+
+/// An address must not start in the middle of a Hangul word, and its
+/// number must not be a quantity (`사고로 16명`, `대로 7점`).
+fn address_edges_ok(text: &str, start: usize, end: usize) -> bool {
+    let starts_word = !text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| ('가'..='힣').contains(&c));
+    let unit = text[end..]
+        .chars()
+        .next()
+        .is_some_and(|c| "점분명개세년월일원회차배초%위등대권편".contains(c));
+    starts_word && !unit
+}
+
+/// Separator check for phone numbers: undashed landlines (`0212345678`)
+/// look like any other 9-10 digit number, so only mobile numbers may be
+/// written without separators.
+fn phone_shape_ok(s: &str) -> bool {
+    let rest = s.strip_prefix("+82").unwrap_or(s);
+    let rest = rest.trim_start_matches([' ', '-', '(']);
+    let rest = rest.strip_prefix('0').unwrap_or(rest);
+    rest.starts_with('1') || s.contains(['-', ' ', '.', ')'])
+}
+
+/// True if `[start, end)` is glued to more digit groups by a separator
+/// (`4111-0508-3809-0366`): then it is part of a longer number, not a phone.
+fn chained(text: &str, start: usize, end: usize) -> bool {
+    let mut before = text[..start].chars().rev();
+    let mut after = text[end..].chars();
+    let sep = |c: Option<char>| matches!(c, Some('-' | '.'));
+    // `]` / `[` = a masking marker that replaced digits, so masking stays idempotent
+    let digit_before = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == ']');
+    let digit_after = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '[');
+    (sep(before.next()) && digit_before(before.next()))
+        || (sep(after.next()) && digit_after(after.next()))
+}
+
+fn current_year() -> u32 {
+    u32::try_from(time::OffsetDateTime::now_utc().year()).unwrap_or(2026)
+}
+
+/// [`rrn_structure_ok`] plus: the birth date must not lie in the future.
+/// `4709227397942` (a 13-digit Visa number) reads as a 2047 birth date.
+fn rrn_plausible(s: &str, this_year: u32) -> bool {
+    if !rrn_structure_ok(s) {
+        return false;
+    }
+    let d = digits(s);
+    let yy = (d[0] * 10 + d[1]) as u32;
+    !matches!(d[6], 3 | 4 | 7 | 8) || 2000 + yy <= this_year
 }
 
 fn digit_boundaries(text: &str, start: usize, end: usize) -> bool {
@@ -488,28 +599,33 @@ fn card_layout_ok(groups: &[(usize, usize)]) -> bool {
 fn iin_ok(d: &[u8]) -> bool {
     let n = d.len();
     let p = |k: usize| d.iter().take(k).fold(0u32, |a, &x| a * 10 + x as u32);
-    match d[0] {
-        4 => matches!(n, 13 | 16 | 19),                // Visa
-        5 => (51..=55).contains(&p(2)) && n == 16,     // Mastercard
-        2 => (2221..=2720).contains(&p(4)) && n == 16, // Mastercard 2-series
-        3 => match p(2) {
-            34 | 37 => n == 15,                                            // Amex
-            35 => (3528..=3589).contains(&p(4)) && (16..=19).contains(&n), // JCB
-            30 | 36 | 38 | 39 => (14..=19).contains(&n),                   // Diners
+    // Maestro: 12-19 digits on its own prefixes
+    let maestro = matches!(p(4), 5018 | 5020 | 5038 | 5893 | 6304 | 6759 | 6761..=6763)
+        && (12..=19).contains(&n);
+    maestro
+        || match d[0] {
+            1 => p(4) == 1800 && n == 15,              // JCB (legacy)
+            4 => matches!(n, 13 | 16 | 19),            // Visa
+            5 => (51..=55).contains(&p(2)) && n == 16, // Mastercard
+            2 => (2221..=2720).contains(&p(4)) && n == 16 || p(4) == 2131 && n == 15, // MC 2-series, JCB (legacy)
+            3 => match p(2) {
+                34 | 37 => n == 15,                                            // Amex
+                35 => (3528..=3589).contains(&p(4)) && (16..=19).contains(&n), // JCB
+                30 | 36 | 38 | 39 => (14..=19).contains(&n),                   // Diners
+                _ => false,
+            },
+            6 => {
+                (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3))) && (16..=19).contains(&n) // Discover
+                    || p(2) == 62 && (16..=19).contains(&n) // UnionPay
+            }
+            9 => n == 16, // KR domestic
             _ => false,
-        },
-        6 => {
-            (p(4) == 6011 || p(2) == 65 || (644..=649).contains(&p(3))) && (16..=19).contains(&n) // Discover
-                || p(2) == 62 && (16..=19).contains(&n) // UnionPay
         }
-        9 => n == 16, // KR domestic
-        _ => false,
-    }
 }
 
 fn card_ok(s: &str) -> bool {
     let d = digits(s);
-    (13..=19).contains(&d.len()) && iin_ok(&d) && luhn_ok(&d)
+    (12..=19).contains(&d.len()) && iin_ok(&d) && luhn_ok(&d)
 }
 
 #[cfg(test)]

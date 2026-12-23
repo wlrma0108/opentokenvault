@@ -5,7 +5,7 @@
 //! business sentence containing either a real-shaped identifier (positive,
 //! with its exact byte span recorded) or a **hard negative**: a number that
 //! looks like an identifier but must not be reported (invalid dates,
-//! Luhn failures, landlines, account numbers, order ids, timestamps,
+//! Luhn failures, business numbers, account numbers, order ids, timestamps,
 //! amounts …).
 //!
 //! All values are synthetic. No real person's data is used.
@@ -160,13 +160,22 @@ fn gen_card(rng: &mut StdRng) -> String {
 }
 
 fn gen_phone(rng: &mut StdRng) -> String {
-    let p = ["010", "010", "010", "010", "011", "016", "017", "019"][rng.gen_range(0..8)];
-    let mid_len = if p == "010" { 4 } else { rng.gen_range(3..=4) };
+    let p = [
+        "010", "010", "010", "010", "011", "016", "017", "019", "02", "031", "051", "070",
+    ][rng.gen_range(0..12)];
+    let mobile = p.starts_with("01");
+    let mid_len = if p == "010" || p == "070" {
+        4
+    } else {
+        rng.gen_range(3..=4)
+    };
     let mid = digits(rng, mid_len);
     let last = digits(rng, 4);
     match rng.gen_range(0..4) {
         0 | 1 => format!("{p}-{mid}-{last}"),
-        2 => format!("{p}{mid}{last}"),
+        // only mobile numbers are detected without separators
+        2 if mobile => format!("{p}{mid}{last}"),
+        2 => format!("({p}) {mid}-{last}"),
         _ => format!("{p}.{mid}.{last}"),
     }
 }
@@ -283,15 +292,12 @@ fn neg_luhn_fail_card(rng: &mut StdRng) -> String {
     group(&format!("{body}{bad}"), &[4, 4, 4, 4], "-")
 }
 
-fn neg_landline(rng: &mut StdRng) -> String {
-    let area = ["02", "031", "051", "1588", "070"][rng.gen_range(0..5)];
-    if area == "1588" {
-        format!("1588-{}", digits(rng, 4))
-    } else {
-        let n = rng.gen_range(3..=4);
-        let mid = digits(rng, n);
-        format!("{area}-{mid}-{}", digits(rng, 4))
-    }
+/// Business numbers (대표번호 1588-xxxx) identify a company, not a person.
+/// Landlines used to be listed here; they are personal data when they are
+/// someone's home number and are now positives (see `gen_phone`).
+fn neg_business_number(rng: &mut StdRng) -> String {
+    let p = ["1588", "1577", "1544", "1600", "1644", "1899"][rng.gen_range(0..6)];
+    format!("{p}-{}", digits(rng, 4))
 }
 
 fn neg_account(rng: &mut StdRng) -> String {
@@ -353,7 +359,7 @@ const POSITIVES: [(&str, PiiKind, Gen); 4] = [
 const NEGATIVES: [(&str, Gen); 7] = [
     ("neg_bad_date_rrn", neg_bad_date_rrn),
     ("neg_luhn_fail_card", neg_luhn_fail_card),
-    ("neg_landline", neg_landline),
+    ("neg_business_number", neg_business_number),
     ("neg_account", neg_account),
     ("neg_order_id", neg_order_id),
     ("neg_ref_13_19", neg_ref_13_19),

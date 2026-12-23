@@ -1,0 +1,155 @@
+"""Build evaluation sets from third-party data only.
+
+Two phases with disjoint sources, so that tuning on one cannot leak into the
+numbers reported for the other:
+
+  dev   KLUE-NER train, NSMC train, Faker seed 1   -> used while developing
+  test  KLUE-NER dev,   NSMC test,  Faker seed 2   -> "before" baseline
+  blind KLUE-NER dev,   NSMC test,  Faker seed 3   -> reported after the freeze
+
+The "before" run on `test` was inspected (card and RRN misses), so its
+Faker values are no longer unseen; `blind` uses a seed nobody looked at.
+KLUE dev / NSMC test text was never used for tuning.
+
+Sets written to out/<phase>/:
+
+  names.jsonl   KLUE sentences, gold = KLUE `PS` (person) spans
+                (annotated by the KLUE authors, not by us)
+  inject.jsonl  a KLUE sentence with ONE Faker(ko_KR) value inserted at a
+                random word boundary. Gold = that value. The carrier text and
+                the value generator are both third-party; we only choose the
+                insertion point. No context keyword is added on purpose.
+  nsmc.jsonl    movie reviews with no labels: any numeric finding is a
+                false-positive candidate (reviewed by hand, see RESULTS.md)
+
+Offsets are Unicode character offsets.
+"""
+
+import json
+import random
+import sys
+from pathlib import Path
+
+from faker import Faker
+
+HERE = Path(__file__).resolve().parent
+DATA = HERE / "data"
+
+PHASES = {
+    "dev": ("klue_ner_train.tsv", "nsmc_train.txt", 1),
+    "test": ("klue_ner_dev.tsv", "nsmc_test.txt", 2),
+    # fresh Faker seed, generated only after development was frozen
+    "blind": ("klue_ner_dev.tsv", "nsmc_test.txt", 3),
+}
+
+INJECT_KINDS = ["rrn", "phone", "card", "email", "address"]
+
+
+def read_klue(path):
+    """Yield (text, [(start, end, tag)]) from the KLUE char-level BIO file."""
+    chars, tags = [], []
+
+    def flush():
+        if not chars:
+            return None
+        text = "".join(chars)
+        spans, cur = [], None
+        for i, t in enumerate(tags):
+            if t.startswith("B-"):
+                if cur:
+                    spans.append(cur)
+                cur = [i, i + 1, t[2:]]
+            elif t.startswith("I-") and cur and cur[2] == t[2:]:
+                cur[1] = i + 1
+            else:
+                if cur:
+                    spans.append(cur)
+                cur = None
+        if cur:
+            spans.append(cur)
+        return text, [tuple(s) for s in spans]
+
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith("##"):
+                continue
+            if line == "":
+                r = flush()
+                if r:
+                    yield r
+                chars, tags = [], []
+                continue
+            c, _, t = line.rpartition("\t")
+            chars.append(c)
+            tags.append(t)
+    r = flush()
+    if r:
+        yield r
+
+
+def phone_class(v):
+    if v.startswith("01"):
+        return "phone_mobile"
+    if v.startswith("070"):
+        return "phone_voip"
+    return "phone_landline"
+
+
+def faker_value(fk, kind):
+    if kind == "rrn":
+        return fk.ssn(), "rrn"
+    if kind == "phone":
+        v = fk.phone_number()
+        return v, phone_class(v)
+    if kind == "card":
+        return fk.credit_card_number(), "card"
+    if kind == "email":
+        return fk.email(), "email"
+    if kind == "address":
+        return fk.address(), "address"
+    raise ValueError(kind)
+
+
+def build(phase, per_kind=1000):
+    klue_file, nsmc_file, seed = PHASES[phase]
+    out = HERE / "out" / phase
+    out.mkdir(parents=True, exist_ok=True)
+    klue = list(read_klue(DATA / klue_file))
+
+    with open(out / "names.jsonl", "w", encoding="utf-8") as f:
+        for i, (text, spans) in enumerate(klue):
+            gold = [{"kind": "name", "start": s, "end": e} for s, e, t in spans if t == "PS"]
+            f.write(json.dumps({"id": f"klue{i}", "text": text, "gold": gold}, ensure_ascii=False) + "\n")
+
+    rng = random.Random(seed)
+    fk = Faker("ko_KR")
+    fk.seed_instance(seed)
+    with open(out / "inject.jsonl", "w", encoding="utf-8") as f:
+        n = 0
+        for kind in INJECT_KINDS:
+            for _ in range(per_kind):
+                text, _spans = rng.choice(klue)
+                words = text.split(" ")
+                at = rng.randint(0, len(words))
+                value, sub = faker_value(fk, kind)
+                prefix = " ".join(words[:at])
+                start = len(prefix) + (1 if at > 0 else 0)
+                new = " ".join(words[:at] + [value] + words[at:])
+                assert new[start : start + len(value)] == value
+                gold = [{"kind": kind, "sub": sub, "start": start, "end": start + len(value)}]
+                f.write(json.dumps({"id": f"inj{n}", "text": new, "gold": gold}, ensure_ascii=False) + "\n")
+                n += 1
+
+    with open(DATA / nsmc_file, encoding="utf-8") as src, open(out / "nsmc.jsonl", "w", encoding="utf-8") as f:
+        next(src)
+        for line in src:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2 and parts[1]:
+                f.write(json.dumps({"id": "nsmc" + parts[0], "text": parts[1], "gold": []}, ensure_ascii=False) + "\n")
+    print(f"{phase}: {len(klue)} KLUE sentences, {n} injected samples -> {out}")
+
+
+if __name__ == "__main__":
+    for p in sys.argv[1:] or ["dev", "test"]:
+        build(p)
