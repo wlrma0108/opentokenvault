@@ -12,6 +12,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 aes-gcm = "0.10"
 hmac = "0.12"
+ed25519-dalek = { version = "2", features = ["pem", "zeroize"] }
 sha2 = "0.10"
 rand = "0.8"
 regex = "1"

@@ -135,7 +135,21 @@ flowchart LR
 주기적으로 외부(WORM 스토리지, 티켓 등)에 기록해 두고 `verify-audit --anchor <hash>`로 확인합니다.
 앵커로 기록한 항목이 체인에서 사라졌으면 실패합니다. 한 파일에는 한 프로세스만 쓰도록 배타적 잠금을 걸고,
 쓰기가 한 번 실패하면(찢어진 줄이 남았을 수 있음) 다시 열어 검증하기 전까지 추가 기록을 거부합니다.
-Merkle 체크포인트와 포함 증명이 다음 단계입니다.
+
+**감사로그 서명.** 해시체인만 있으면 파일을 쓸 수 있는 사람이 로그를 통째로 다시 만들 수 있고, 따로 보관한 head
+hash가 있어야만 드러납니다. `--audit-key`를 주면 항목마다 Ed25519 서명을 붙입니다. 개인키가 없는 사람의 재작성은
+공개키만으로 드러납니다.
+
+```bash
+openssl genpkey -algorithm ed25519 -out audit.key          # 프록시만 읽을 수 있게 보관
+openssl pkey -in audit.key -pubout -out audit.pub          # 감사자에게 전달
+otv-proxy serve --audit-key audit.key ...
+otv-proxy verify-audit audit.jsonl --public-key audit.pub  # 서명이 없거나 다른 키면 exit 2
+```
+
+두 가지는 서명으로 막지 못합니다. 프록시 호스트의 root는 개인키를 읽을 수 있습니다. 뒤쪽 항목을 잘라낸 로그는 남은
+서명이 모두 유효하므로 여전히 앵커가 필요합니다. 한 파일에 서명한 항목과 안 한 항목, 다른 키의 항목을 섞지 않도록
+서명을 켜거나 키를 바꿀 때는 새 파일로 시작해야 합니다.
 
 **검사 범위는 본문만이 아닙니다.** 개인정보는 `/customers/900101-1234567`처럼 URL 경로에도,
 `?mail=hong%40bank.kr`처럼 인코딩된 쿼리에도, `X-Customer-Phone` 같은 사용자 정의 헤더에도 실립니다.
@@ -312,7 +326,8 @@ Presidio는 외국 인명까지 포함한 이름 재현율이 훨씬 높습니�
 | 업스트림 리다이렉트로 다른 호스트에 전달 | 리다이렉트 미추적 |
 | 사고 후 로그 조작 | 해시체인 검증, 깨진 체인에 append 거부 |
 | 두 프로세스가 같은 로그에 기록해 체인이 갈라짐 | 배타적 파일 잠금, 쓰기 실패 후 추가 기록 거부, 권한 0600 |
-| 로그 꼬리 절단·전체 재작성 | 외부 앵커 대조(`--anchor`) |
+| 로그 전체 재작성 | 항목별 Ed25519 서명(`--audit-key`), 외부 앵커 대조 |
+| 로그 꼬리 절단 | 외부 앵커 대조(`--anchor`) |
 | 볼트 암호문 교체·변조 | GCM 인증 + 토큰 AAD 바인딩 |
 | 볼트 유출 시 토큰↔원문 추측 | 랜덤 토큰, 키드 blind index |
 
@@ -336,7 +351,7 @@ cargo run -p otv-proxy -- serve --upstream https://api.example.com --policy exam
 {"default": "redact", "overrides": {"card_number": "partial", "email": "partial"}}
 ```
 
-환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_MODE`, `OTV_POLICY`,
+환경변수: `OTV_LISTEN`, `OTV_UPSTREAM`, `OTV_AUDIT_LOG`, `OTV_AUDIT_KEY`, `OTV_MODE`, `OTV_POLICY`,
 `OTV_MAX_BODY`, `OTV_TIMEOUT_SECS`, `OTV_LOG_FORMAT=json`, `OTV_ALLOW_EPHEMERAL_VAULT`,
 `OTV_ALLOW_BINARY_ATTACHMENTS`, `OTV_TLS_CERT`, `OTV_TLS_KEY`, `OTV_TLS_CLIENT_CA`, `OTV_ALLOW_PLAINTEXT`,
 `OTV_HEALTH_URL`, `OTV_HEALTH_CA`.

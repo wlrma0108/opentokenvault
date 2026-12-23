@@ -1,12 +1,12 @@
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use otv_core::vault::Kek;
-use otv_core::{audit, MaskMode, MaskStats, Masker, Policy, Vault};
+use otv_core::{audit, AuditSigner, AuditVerifier, MaskMode, MaskStats, Masker, Policy, Vault};
 use otv_proxy::{router, upstream_client, AppState};
 
 #[derive(Parser)]
@@ -88,6 +88,10 @@ struct TlsArgs {
     allow_plaintext: bool,
 }
 
+fn read_key(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Requests arrive unmasked, so without TLS only this host may connect
 /// unless the operator says otherwise.
 fn check_listen(listen: SocketAddr, tls: bool, allow_plaintext: bool) -> Result<(), String> {
@@ -118,6 +122,9 @@ enum Cmd {
         /// Audit log path (JSON Lines, hash-chained).
         #[arg(long, env = "OTV_AUDIT_LOG", default_value = "otv-audit.jsonl")]
         audit_log: PathBuf,
+        /// Ed25519 private key (PKCS#8 PEM) that signs every audit entry.
+        #[arg(long, env = "OTV_AUDIT_KEY")]
+        audit_key: Option<PathBuf>,
         #[command(flatten)]
         policy: PolicyArgs,
         /// Max request body in bytes.
@@ -163,6 +170,9 @@ enum Cmd {
         /// the chain (tail truncation or full rewrite).
         #[arg(long)]
         anchor: Option<String>,
+        /// Ed25519 public key (PEM). Fails unless every entry is signed by it.
+        #[arg(long)]
+        public_key: Option<PathBuf>,
     },
     /// Demo upstream that echoes what it receives (for local demos only).
     EchoUpstream {
@@ -269,7 +279,17 @@ async fn echo(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Logs go to stderr so `scan` output on stdout stays clean.
     // OTV_LOG_FORMAT=json for log shippers (one JSON object per line).
     let filter =
@@ -288,6 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             listen,
             upstream,
             audit_log,
+            audit_key,
             policy,
             max_body,
             timeout_secs,
@@ -314,7 +335,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into(),
                 );
             }
-            let audit = Arc::new(otv_core::AuditLog::open(&audit_log)?);
+            let audit = Arc::new(match &audit_key {
+                Some(path) => {
+                    let signer = AuditSigner::from_pem(&read_key(path)?)?;
+                    tracing::info!(key_id = %signer.verifier().key_id(), "audit entries are signed");
+                    otv_core::AuditLog::open_signed(&audit_log, signer)?
+                }
+                None => otv_core::AuditLog::open(&audit_log)?,
+            });
             let state = AppState {
                 client: upstream_client(Duration::from_secs(timeout_secs))?,
                 upstream: upstream.clone(),
@@ -349,13 +377,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", masker(policy.load()?)?.mask_text(&input, &mut stats));
             eprintln!("masked: {}", serde_json::to_string(&stats)?);
         }
-        Cmd::VerifyAudit { path, anchor } => {
-            let res = match &anchor {
-                Some(a) => audit::verify_with_anchor(&path, a),
-                None => audit::verify(&path),
+        Cmd::VerifyAudit {
+            path,
+            anchor,
+            public_key,
+        } => {
+            let key = match &public_key {
+                Some(p) => Some(AuditVerifier::from_pem(&read_key(p)?)?),
+                None => None,
             };
-            match res {
-                Ok(r) => println!("OK entries={} head={}", r.entries, r.head_hash),
+            match audit::verify_with(&path, anchor.as_deref(), key.as_ref()) {
+                Ok(r) => {
+                    let signed = match &key {
+                        Some(k) => format!(" signed_by={}", k.key_id()),
+                        None if r.signed => " signatures=unchecked (pass --public-key)".into(),
+                        None => String::new(),
+                    };
+                    println!("OK entries={} head={}{signed}", r.entries, r.head_hash);
+                }
                 Err(e) => {
                     eprintln!("TAMPERED: {e}");
                     std::process::exit(2);

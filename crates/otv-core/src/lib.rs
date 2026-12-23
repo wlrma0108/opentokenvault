@@ -26,7 +26,9 @@ pub mod names;
 mod names_data;
 pub mod vault;
 
-pub use audit::{verify_with_anchor, AuditError, AuditLog, VerifyReport};
+pub use audit::{
+    verify_with, verify_with_anchor, AuditError, AuditLog, AuditSigner, AuditVerifier, VerifyReport,
+};
 pub use detect::{Detector, Finding, PiiKind};
 pub use encoded::{Inspection, Uninspectable};
 pub use mask::{MaskMode, MaskStats, Masker, Policy, PolicyError};

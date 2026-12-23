@@ -10,8 +10,14 @@
 //! detected from the file alone. Record the head hash externally from time to
 //! time (WORM storage, a ticket, a transparency log) and check later with
 //! [`verify_with_anchor`]: the anchored entry must still be in the chain, so
-//! any truncation below it or any full rewrite fails. Merkle checkpoints
-//! with inclusion proofs are the next step.
+//! any truncation below it or any full rewrite fails.
+//!
+//! With a signing key ([`AuditLog::open_signed`]) every entry also carries an
+//! Ed25519 signature of its hash. Whoever can write the file but does not
+//! hold the key can then no longer rewrite it unnoticed, and an auditor only
+//! needs the public key. Two limits remain: root on the proxy host can read
+//! the key, and a cut-off tail leaves a shorter log whose signatures are all
+//! valid, so anchoring the head hash is still needed against truncation.
 //!
 //! The log never contains raw personal data, only counts per kind.
 
@@ -20,6 +26,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -51,6 +59,20 @@ pub enum AuditError {
         /// Entries present.
         entries: u64,
     },
+    /// An entry is unsigned, or not signed by the expected key.
+    #[error("line {line}: {reason}")]
+    Signature {
+        /// 1-based line number.
+        line: usize,
+        /// Human-readable reason.
+        reason: &'static str,
+    },
+    /// The log is signed but was opened without a signing key.
+    #[error("the log is signed; open it with its signing key, or start a new file")]
+    SigningMode,
+    /// A key could not be read.
+    #[error("invalid {0}: expected an Ed25519 key in PEM form")]
+    Key(&'static str),
     /// Another process holds the log open for writing.
     #[error("audit log is locked by another writer")]
     Locked,
@@ -65,6 +87,63 @@ pub enum AuditError {
         /// Human-readable reason.
         reason: String,
     },
+}
+
+/// What is signed: a fixed prefix, so that a signature made for the audit
+/// log means nothing in any other protocol, and the entry hash, which covers
+/// the content, the position and the whole chain before it.
+fn signed_message(hash: &str) -> Vec<u8> {
+    [b"otv-audit-v1\0", hash.as_bytes()].concat()
+}
+
+/// Signs audit entries. The private key is wiped from memory on drop.
+pub struct AuditSigner(SigningKey);
+
+impl AuditSigner {
+    /// Read a PKCS#8 PEM key (`openssl genpkey -algorithm ed25519`).
+    pub fn from_pem(pem: &str) -> Result<Self, AuditError> {
+        SigningKey::from_pkcs8_pem(pem)
+            .map(Self)
+            .map_err(|_| AuditError::Key("audit signing key"))
+    }
+
+    /// The matching public key.
+    pub fn verifier(&self) -> AuditVerifier {
+        AuditVerifier(self.0.verifying_key())
+    }
+
+    fn sign(&self, hash: &str) -> String {
+        hex::encode(self.0.sign(&signed_message(hash)).to_bytes())
+    }
+}
+
+/// Checks entry signatures. Holds only the public key.
+#[derive(Debug, Clone)]
+pub struct AuditVerifier(VerifyingKey);
+
+impl AuditVerifier {
+    /// Read a public key in PEM form (`openssl pkey -pubout`).
+    pub fn from_pem(pem: &str) -> Result<Self, AuditError> {
+        VerifyingKey::from_public_key_pem(pem)
+            .map(Self)
+            .map_err(|_| AuditError::Key("audit public key"))
+    }
+
+    /// First 16 hex digits of the key's SHA-256, to compare keys by eye.
+    pub fn key_id(&self) -> String {
+        hex::encode(&Sha256::digest(self.0.as_bytes())[..8])
+    }
+
+    fn check(&self, entry: &AuditEntry) -> Result<(), &'static str> {
+        let sig = entry.sig.as_deref().ok_or("entry is not signed")?;
+        let sig = hex::decode(sig)
+            .ok()
+            .and_then(|b| Signature::from_slice(&b).ok())
+            .ok_or("malformed signature")?;
+        self.0
+            .verify_strict(&signed_message(&entry.hash), &sig)
+            .map_err(|_| "signature does not match the public key")
+    }
 }
 
 /// One audit record.
@@ -84,6 +163,9 @@ pub struct AuditEntry {
     pub prev_hash: String,
     /// Hash of this entry.
     pub hash: String,
+    /// Ed25519 signature of `hash`, hex. Absent in unsigned logs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -120,12 +202,13 @@ pub struct VerifyReport {
     pub entries: u64,
     /// Hash of the last entry (or [`GENESIS`] if empty). Anchor this.
     pub head_hash: String,
+    /// The log carries signatures. They were only checked if a key was given.
+    pub signed: bool,
 }
 
-/// Verify a log file end to end.
+/// Verify a log file end to end (chain only).
 pub fn verify(path: impl AsRef<Path>) -> Result<VerifyReport, AuditError> {
-    let file = File::open(path)?;
-    verify_reader(BufReader::new(file))
+    verify_with(path, None, None)
 }
 
 /// Verify the chain *and* that an entry with hash `anchor` (recorded
@@ -134,28 +217,43 @@ pub fn verify_with_anchor(
     path: impl AsRef<Path>,
     anchor: &str,
 ) -> Result<VerifyReport, AuditError> {
+    verify_with(path, Some(anchor), None)
+}
+
+/// Verify the chain and, if given, that `anchor` is still part of it and
+/// that every entry is signed by `key`.
+pub fn verify_with(
+    path: impl AsRef<Path>,
+    anchor: Option<&str>,
+    key: Option<&AuditVerifier>,
+) -> Result<VerifyReport, AuditError> {
     let file = File::open(path)?;
-    let mut found = anchor == GENESIS;
-    let report = verify_reader_with(BufReader::new(file), |e| found |= e.hash == anchor)?;
+    let mut found = anchor.is_none_or(|a| a == GENESIS);
+    let report = verify_reader_with(BufReader::new(file), |line, e| {
+        found |= anchor == Some(e.hash.as_str());
+        match key {
+            Some(key) => key
+                .check(e)
+                .map_err(|reason| AuditError::Signature { line, reason }),
+            None => Ok(()),
+        }
+    })?;
     if !found {
         return Err(AuditError::AnchorMissing {
-            anchor: anchor.to_owned(),
+            anchor: anchor.unwrap_or_default().to_owned(),
             entries: report.entries,
         });
     }
     Ok(report)
 }
 
-fn verify_reader(reader: impl BufRead) -> Result<VerifyReport, AuditError> {
-    verify_reader_with(reader, |_| {})
-}
-
 fn verify_reader_with(
     reader: impl BufRead,
-    mut visit: impl FnMut(&AuditEntry),
+    mut visit: impl FnMut(usize, &AuditEntry) -> Result<(), AuditError>,
 ) -> Result<VerifyReport, AuditError> {
     let mut prev = GENESIS.to_owned();
     let mut n = 0u64;
+    let mut signed = false;
     for (i, line) in reader.lines().enumerate() {
         let line = line?;
         let lineno = i + 1;
@@ -180,13 +278,15 @@ fn verify_reader_with(
         if e.compute_hash() != e.hash {
             return Err(broken("entry hash mismatch (content modified)".into()));
         }
-        visit(&e);
+        visit(lineno, &e)?;
+        signed |= e.sig.is_some();
         prev = e.hash;
         n += 1;
     }
     Ok(VerifyReport {
         entries: n,
         head_hash: prev,
+        signed,
     })
 }
 
@@ -202,13 +302,25 @@ struct State {
 /// Writer handle. Verifies the existing chain on open; `Sync`.
 pub struct AuditLog {
     path: PathBuf,
+    signer: Option<AuditSigner>,
     state: Mutex<State>,
 }
 
 impl AuditLog {
-    /// Open (or create) a log. Refuses to append to a broken chain.
+    /// Open (or create) an unsigned log. Refuses to append to a broken chain
+    /// or to a signed log.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AuditError> {
-        let path = path.into();
+        Self::open_with(path.into(), None)
+    }
+
+    /// Open (or create) a log whose entries are signed. Refuses to append
+    /// unless every existing entry was signed with the same key: to start
+    /// signing, or to change the key, start a new file.
+    pub fn open_signed(path: impl Into<PathBuf>, signer: AuditSigner) -> Result<Self, AuditError> {
+        Self::open_with(path.into(), Some(signer))
+    }
+
+    fn open_with(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -220,9 +332,30 @@ impl AuditLog {
         // One writer per file: two processes appending would fork the chain.
         file.try_lock().map_err(|_| AuditError::Locked)?;
         // Verify only after taking the lock, so nobody appends in between.
-        let report = verify(&path)?;
+        let mut last = None;
+        let report = verify_reader_with(BufReader::new(File::open(&path)?), |line, e| {
+            if signer.is_some() && e.sig.is_none() {
+                return Err(AuditError::Signature {
+                    line,
+                    reason: "entry is not signed",
+                });
+            }
+            last = Some((line, e.clone()));
+            Ok(())
+        })?;
+        match (&signer, last) {
+            (None, _) if report.signed => return Err(AuditError::SigningMode),
+            // The last hash covers every entry before it, so its signature
+            // vouches for the whole file: restarting stays fast on long logs.
+            (Some(s), Some((line, e))) => s
+                .verifier()
+                .check(&e)
+                .map_err(|reason| AuditError::Signature { line, reason })?,
+            _ => {}
+        }
         Ok(Self {
             path,
+            signer,
             state: Mutex::new(State {
                 file,
                 next_seq: report.entries,
@@ -259,8 +392,10 @@ impl AuditLog {
             detail,
             prev_hash: st.head.clone(),
             hash: String::new(),
+            sig: None,
         };
         e.hash = e.compute_hash();
+        e.sig = self.signer.as_ref().map(|s| s.sign(&e.hash));
         let mut line = serde_json::to_vec(&e).expect("serializable");
         line.push(b'\n');
         if let Err(e) = st.file.write_all(&line).and_then(|()| st.file.sync_data()) {
@@ -408,5 +543,126 @@ mod tests {
             verify(&p),
             Err(AuditError::Broken { line: 1, .. })
         ));
+    }
+
+    use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
+
+    /// (private PEM, public PEM) of a fixed test key.
+    fn key_pair(seed: u8) -> (String, String) {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        (
+            key.to_pkcs8_pem(Default::default()).unwrap().to_string(),
+            key.verifying_key()
+                .to_public_key_pem(Default::default())
+                .unwrap(),
+        )
+    }
+
+    fn other_signer() -> AuditSigner {
+        AuditSigner::from_pem(&key_pair(2).0).unwrap()
+    }
+
+    fn signer() -> AuditSigner {
+        AuditSigner::from_pem(&key_pair(1).0).unwrap()
+    }
+
+    fn check(p: &Path) -> Result<VerifyReport, AuditError> {
+        let key = AuditVerifier::from_pem(&key_pair(1).1).unwrap();
+        verify_with(p, None, Some(&key))
+    }
+
+    /// Three signed entries.
+    fn write_signed(dir: &tempfile::TempDir, signer: AuditSigner) -> PathBuf {
+        let p = dir.path().join("signed.jsonl");
+        let log = AuditLog::open_signed(&p, signer).unwrap();
+        for i in 0..3 {
+            log.append("egress", &format!("req-{i}"), json!({"rrn": i}))
+                .unwrap();
+        }
+        p
+    }
+
+    #[test]
+    fn signed_log_verifies_with_the_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_signed(&dir, signer());
+        assert_eq!(check(&p).unwrap().entries, 3);
+        // reopening with the same key continues the log
+        let log = AuditLog::open_signed(&p, signer()).unwrap();
+        log.append("egress", "req-3", json!({})).unwrap();
+        assert_eq!(check(&p).unwrap().entries, 4);
+        // the chain alone can still be checked without the key
+        assert_eq!(verify(&p).unwrap().entries, 4);
+    }
+
+    #[test]
+    fn rewrite_without_the_key_is_detected_without_an_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        // a valid chain, but unsigned
+        let p = write_three(&dir);
+        assert!(verify(&p).is_ok());
+        assert!(matches!(
+            check(&p),
+            Err(AuditError::Signature { line: 1, .. })
+        ));
+        // a valid chain signed with someone else's key
+        let p = write_signed(&dir, other_signer());
+        assert!(verify(&p).is_ok());
+        assert!(matches!(
+            check(&p),
+            Err(AuditError::Signature { line: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn signature_cannot_be_moved_to_another_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_signed(&dir, signer());
+        let mut entries: Vec<AuditEntry> = std::fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        entries[1].sig = entries[0].sig.clone();
+        let text: String = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap() + "\n")
+            .collect();
+        std::fs::write(&p, text).unwrap();
+        assert!(matches!(
+            check(&p),
+            Err(AuditError::Signature { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn signed_and_unsigned_entries_never_mix_in_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let signed = write_signed(&dir, signer());
+        assert!(matches!(
+            AuditLog::open(&signed),
+            Err(AuditError::SigningMode)
+        ));
+        let unsigned = write_three(&dir);
+        assert!(AuditLog::open_signed(&unsigned, signer()).is_err());
+        assert!(AuditLog::open_signed(&signed, other_signer()).is_err());
+    }
+
+    #[test]
+    fn unsigned_entries_keep_the_old_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_three(&dir);
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("sig"));
+    }
+
+    #[test]
+    fn bad_keys_are_rejected() {
+        assert!(AuditSigner::from_pem("not a key").is_err());
+        assert!(AuditSigner::from_pem(&key_pair(1).1).is_err());
+        assert!(AuditVerifier::from_pem(&key_pair(1).0).is_err());
+        assert_eq!(
+            signer().verifier().key_id(),
+            AuditVerifier::from_pem(&key_pair(1).1).unwrap().key_id()
+        );
     }
 }

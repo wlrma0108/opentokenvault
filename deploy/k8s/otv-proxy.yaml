@@ -35,6 +35,8 @@ spec:
             - { name: OTV_UPSTREAM, value: "https://api.llm-vendor.example" }
             - { name: OTV_POLICY, value: /etc/otv/policy.json }
             - { name: OTV_LOG_FORMAT, value: json }
+            # signs every audit entry; auditors verify with the public key
+            - { name: OTV_AUDIT_KEY, value: /etc/otv-audit-key/audit.key }
             # mTLS: apps present a certificate signed by ca.crt, and the audit
             # log names them. Certificates are read at start: roll the pods
             # after renewal.
@@ -56,7 +58,10 @@ spec:
             - { name: audit, mountPath: /data }
             - { name: policy, mountPath: /etc/otv, readOnly: true }
             - { name: tls, mountPath: /etc/otv-tls, readOnly: true }
+            - { name: audit-key, mountPath: /etc/otv-audit-key, readOnly: true }
       volumes:
+        - name: audit-key   # openssl genpkey -algorithm ed25519; readable by the proxy only
+          secret: { secretName: otv-audit-key, defaultMode: 0440 }
         - name: tls
           secret: { secretName: otv-proxy-tls }   # tls.crt, tls.key, ca.crt (e.g. a cert-manager Certificate)
         - name: policy

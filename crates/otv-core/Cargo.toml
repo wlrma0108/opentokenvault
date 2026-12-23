@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 aes-gcm.workspace = true
 hmac.workspace = true
+ed25519-dalek.workspace = true
 sha2.workspace = true
 rand.workspace = true
 regex.workspace = true
