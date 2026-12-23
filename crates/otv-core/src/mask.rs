@@ -109,7 +109,8 @@ impl Masker {
         let mut last = 0;
         for f in findings {
             out.push_str(&text[last..f.start]);
-            out.push_str(&self.replace(f.kind, &text[f.start..f.end]));
+            let raw = crate::detect::normalize(&text[f.start..f.end]);
+            out.push_str(&self.replace(f.kind, &raw));
             *stats.entry(f.kind).or_default() += 1;
             last = f.end;
         }
@@ -117,17 +118,46 @@ impl Masker {
         out
     }
 
-    /// Mask every string value (recursively) in a JSON document in place.
-    /// Object keys are left untouched.
+    /// Mask a JSON document in place, recursively:
+    ///
+    /// * string values;
+    /// * **object keys** (`{"900101-1234567": {...}}` must not leak either);
+    ///   if two masked keys collide, later ones get a `#2`, `#3` … suffix so
+    ///   no entry is silently dropped;
+    /// * **numbers** that contain an identifier (a card number sent as
+    ///   `4111111111111111` rather than `"4111…"`): the number is replaced by
+    ///   the masked string, so the type changes from number to string.
     pub fn mask_json(&self, value: &mut Value, stats: &mut MaskStats) {
         match value {
             Value::String(s) => {
                 let masked = self.mask_text(s, stats);
                 *s = masked;
             }
+            Value::Number(n) => {
+                let text = n.to_string();
+                let masked = self.mask_text(&text, stats);
+                if masked != text {
+                    *value = Value::String(masked);
+                }
+            }
             Value::Array(items) => items.iter_mut().for_each(|v| self.mask_json(v, stats)),
-            Value::Object(map) => map.values_mut().for_each(|v| self.mask_json(v, stats)),
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::Object(map) => {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    self.mask_json(&mut v, stats);
+                    let mut key = self.mask_text(&k, stats);
+                    if map.contains_key(&key) {
+                        let base = key.clone();
+                        let mut i = 2;
+                        while map.contains_key(&key) {
+                            key = format!("{base}#{i}");
+                            i += 1;
+                        }
+                    }
+                    map.insert(key, v);
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
         }
     }
 
@@ -258,7 +288,9 @@ mod tests {
             "model": "some-llm",
             "messages": [{"role": "user", "content": SAMPLE}],
             "metadata": {"n": 3, "tags": ["010-9999-8888"]},
-            "900101-1234567": true
+            "900101-1234567": true,
+            "800101-2234567": false,
+            "pan_as_number": 4111111111111111u64
         });
         let mut st = MaskStats::new();
         m.mask_json(&mut doc, &mut st);
@@ -267,5 +299,20 @@ mod tests {
         assert!(!s.contains("010-9999-8888"));
         assert_eq!(doc["metadata"]["n"], 3);
         assert_eq!(st[&PiiKind::Phone], 2);
+        assert!(
+            !s.contains("900101") && !s.contains("800101"),
+            "keys must be masked: {s}"
+        );
+        let mut both = [
+            doc["[REDACTED:RRN]"].as_bool(),
+            doc["[REDACTED:RRN]#2"].as_bool(),
+        ];
+        both.sort();
+        assert_eq!(
+            both,
+            [Some(false), Some(true)],
+            "colliding keys are kept, not dropped"
+        );
+        assert_eq!(doc["pan_as_number"], "[REDACTED:CARD]");
     }
 }

@@ -14,6 +14,14 @@
 //! used as a filter (it would cause false negatives). It is exposed as
 //! [`rrn_legacy_checksum_ok`] for callers that want a confidence signal.
 //!
+//! **Evasion resistance.** Before matching, text is normalized: fullwidth
+//! forms (`９００１０１－…`, `ｈｏｎｇ＠…`) become ASCII, every Unicode dash
+//! (`‐ ‑ ‒ – — ― −`) becomes `-`, exotic spaces become a plain space, and
+//! invisible characters (zero-width space/joiners, soft hyphen, BOM) are
+//! dropped. Findings are mapped back to byte ranges of the *original* text,
+//! so masking also removes the invisible characters inside a match. An LLM
+//! reads `900101–1234567` exactly like `900101-1234567`; so must we.
+//!
 //! The Rust `regex` crate has no look-around, so digit boundaries are
 //! enforced manually: a match that touches another digit is rejected, which
 //! prevents e.g. a 13-digit window inside a 20-digit reference number from
@@ -86,9 +94,11 @@ impl Detector {
     /// Compile the built-in detectors.
     pub fn new() -> Self {
         Self {
-            rrn: Regex::new(r"\d{6}[- ]?\d{7}").expect("valid regex"),
-            card: Regex::new(r"\d+(?:[ -]\d+)*").expect("valid regex"),
-            phone: Regex::new(r"01[016789][- .]?\d{3,4}[- .]?\d{4}").expect("valid regex"),
+            rrn: Regex::new(r"[0-9]{6}[- ]?[0-9]{7}").expect("valid regex"),
+            card: Regex::new(r"[0-9]+(?:[ -][0-9]+)*").expect("valid regex"),
+            // 010-1234-5678, 01012345678, +82-10-1234-5678, +82 010 1234 5678
+            phone: Regex::new(r"(?:\+82[- ]?0?|0)1[016789][- .]?[0-9]{3,4}[- .]?[0-9]{4}")
+                .expect("valid regex"),
             email: Regex::new(
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
@@ -100,7 +110,9 @@ impl Detector {
     ///
     /// When two candidates overlap, the higher-priority kind wins
     /// (RRN > card > phone > e-mail).
-    pub fn scan(&self, text: &str) -> Vec<Finding> {
+    pub fn scan(&self, original: &str) -> Vec<Finding> {
+        let norm = Normalized::new(original);
+        let text: &str = &norm.text;
         let mut accepted: Vec<Finding> = Vec::new();
         for kind in PiiKind::ALL {
             if kind == PiiKind::CardNumber {
@@ -125,7 +137,75 @@ impl Detector {
             }
         }
         accepted.sort_by_key(|f| f.start);
+        for f in &mut accepted {
+            (f.start, f.end) = norm.original_range(f.start, f.end);
+        }
         accepted
+    }
+}
+
+/// Map one character to its canonical form for matching.
+/// `None` = drop it (invisible), `Some(c)` = use `c`.
+fn canonical(c: char) -> Option<char> {
+    match c {
+        // invisible: soft hyphen, zero-width space/non-joiner/joiner, word joiner, BOM
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' => None,
+        // dashes and minus signs
+        '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FE58}' | '\u{FE63}' => Some('-'),
+        // no-break, typographic and ideographic spaces
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{3000}' => Some(' '),
+        // fullwidth ASCII block (digits, letters, @, ., -, +)
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0),
+        _ => Some(c),
+    }
+}
+
+/// Canonical form of `s` (see module docs). Used by the masker so partial
+/// masking and tokenization see the same value the detector validated.
+pub fn normalize(s: &str) -> String {
+    s.chars().filter_map(canonical).collect()
+}
+
+/// Normalized text plus a byte-offset map back to the original.
+/// Input with nothing to normalize (the common case, Korean text included)
+/// is borrowed as is, with no map.
+struct Normalized<'a> {
+    text: std::borrow::Cow<'a, str>,
+    /// For each byte of `text`: (start, end) byte offsets of the original char.
+    map: Option<Vec<(usize, usize)>>,
+}
+
+impl<'a> Normalized<'a> {
+    fn new(original: &'a str) -> Self {
+        if original.is_ascii() || original.chars().all(|c| canonical(c) == Some(c)) {
+            return Self {
+                text: std::borrow::Cow::Borrowed(original),
+                map: None,
+            };
+        }
+        let mut text = String::with_capacity(original.len());
+        let mut map = Vec::with_capacity(original.len());
+        for (i, c) in original.char_indices() {
+            if let Some(n) = canonical(c) {
+                let end = i + c.len_utf8();
+                for _ in 0..n.len_utf8() {
+                    map.push((i, end));
+                }
+                text.push(n);
+            }
+        }
+        Self {
+            text: std::borrow::Cow::Owned(text),
+            map: Some(map),
+        }
+    }
+
+    /// Original byte range covering normalized range `[start, end)`.
+    fn original_range(&self, start: usize, end: usize) -> (usize, usize) {
+        match &self.map {
+            Some(m) => (m[start].0, m[end - 1].1),
+            None => (start, end),
+        }
     }
 }
 
@@ -232,7 +312,7 @@ pub fn rrn_structure_ok(s: &str) -> bool {
         return false; // born before 1900: not a realistic live identifier
     }
     let year = century + yy;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
     let max_day = match mm {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -274,7 +354,7 @@ pub fn luhn_ok(d: &[u8]) -> bool {
             }
         })
         .sum();
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 /// Separated card numbers are printed in a small set of layouts
@@ -378,6 +458,44 @@ mod tests {
         // Amex grouping and Mastercard 2-series
         assert_eq!(kinds("3782 822463 10005"), vec![PiiKind::CardNumber]);
         assert_eq!(kinds("2221000000000009"), vec![PiiKind::CardNumber]);
+    }
+
+    #[test]
+    fn unicode_evasions_are_detected_on_original_spans() {
+        let d = Detector::new();
+        // en dash, fullwidth digits + fullwidth hyphen, zero-width space inside
+        for text in [
+            "주민번호 900101\u{2013}1234567 입니다",
+            "주민번호 ９００１０１－１２３４５６７ 입니다",
+            "주민번호 9001\u{200B}01-1234567 입니다",
+        ] {
+            let f = d.scan(text);
+            assert_eq!(f.len(), 1, "{text:?}");
+            assert_eq!(f[0].kind, PiiKind::Rrn);
+            let hit = &text[f[0].start..f[0].end];
+            assert!(hit.starts_with('9') || hit.starts_with('９'), "{hit:?}");
+            assert!(text[f[0].end..].starts_with(" 입니다"));
+        }
+        assert_eq!(
+            kinds("카드 4111\u{00A0}1111\u{00A0}1111\u{00A0}1111"),
+            vec![PiiKind::CardNumber]
+        );
+        assert_eq!(
+            kinds("ｈｏｎｇ＠ｂａｎｋ．ｃｏ．ｋｒ"),
+            vec![PiiKind::Email]
+        );
+    }
+
+    #[test]
+    fn international_phone_format() {
+        for p in [
+            "+82-10-1234-5678",
+            "+82 10 1234 5678",
+            "+821012345678",
+            "+82 010-1234-5678",
+        ] {
+            assert_eq!(kinds(p), vec![PiiKind::Phone], "{p}");
+        }
     }
 
     #[test]
