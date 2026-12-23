@@ -22,8 +22,9 @@ $ python -m venv .venv && . .venv/bin/activate && pip install -r requirements.tx
 $ ./fetch.sh
 $ cargo build --release -p otv-bench           # target/release/otv-scan
 $ python build_sets.py                         # out/{dev,test,blind}/*.jsonl
-$ python evaluate.py blind --label after       # OTV + Presidio + korean-pii
-$ python evaluate.py blind --systems otv       # OTV만 (Faker만 있으면 됨)
+$ python evaluate.py blind2 --label after      # OTV + Presidio + korean-pii
+$ python evaluate.py blind2 --systems otv      # OTV만 (Faker만 있으면 됨)
+$ python name_breakdown.py blind2              # 이름 모양별 재현율
 ```
 
 `otv-scan`은 JSON Lines를 읽어 탐지 결과를 문자 단위 위치로 돌려주는 작은 바이너리입니다.
@@ -32,7 +33,8 @@ $ python evaluate.py blind --systems otv       # OTV만 (Faker만 있으면 됨)
 
 - 단계를 나눴습니다. `dev`(KLUE train, NSMC train, Faker seed 1)로만 개발하고, 숫자는 코드를 고정한 뒤
   `blind`(KLUE dev, NSMC test, Faker seed 3)에서 냅니다. `test`(seed 2)는 보완 전 기준선을 잴 때 열어
-  봤기 때문에 보고용으로 쓰지 않습니다.
+  봤기 때문에 보고용으로 쓰지 않습니다. 1차 보고 뒤 `blind`의 예시도 읽었으므로 2차 숫자는 새 시드의
+  `blind2`로 냅니다.
 - 이름 사전·불용어는 사람이 고르지 않고 [`tune_names.py`](tune_names.py)가 KLUE train에서 뽑아
   `crates/otv-core/src/names_data.rs`를 생성합니다. KLUE dev는 읽지 않습니다.
 - Faker 값을 끼울 때 "계좌", "주민번호" 같은 키워드를 붙이지 않습니다. 문맥 없이도 잡히는지 봅니다.

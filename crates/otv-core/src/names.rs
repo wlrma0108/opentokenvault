@@ -18,11 +18,14 @@
 //! This is a precision-first rule set, not a statistical NER model. It will
 //! miss names in free text with no such context ("어제 철수랑 만났다").
 
-use std::collections::HashSet;
+use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use regex::Regex;
 
-use crate::names_data::{GIVEN_NAMES, STOP_WORDS};
+use crate::names_data::{
+    GIVEN_NAMES, LEFT_WORDS, STOP_WORDS, SYL_BIAS, SYL_FIRST, SYL_SECOND, SYL_UNSEEN,
+};
 
 /// Compound surnames first, so the alternation prefers them.
 const SURNAMES: &str = "남궁|황보|제갈|선우|독고|사공|서문|동방|\
@@ -288,6 +291,9 @@ pub struct NameDetector {
     stop_exact: HashSet<&'static str>,
     /// first characters of [`HONORIFICS`] and [`TITLES`]
     title_first: HashSet<char>,
+    left_words: HashSet<&'static str>,
+    syl_first: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
+    syl_second: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     /// label right before the candidate (anchored at the end of the window)
     label_before: Regex,
     /// honorific or title right after the candidate (anchored at the start)
@@ -319,6 +325,9 @@ impl NameDetector {
             given: GIVEN_NAMES.iter().copied().collect(),
             stop_prefix: STOP.iter().copied().collect(),
             stop_exact: STOP_WORDS.iter().copied().collect(),
+            left_words: LEFT_WORDS.iter().copied().collect(),
+            syl_first: SYL_FIRST.iter().copied().collect(),
+            syl_second: SYL_SECOND.iter().copied().collect(),
             title_first: HONORIFICS
                 .split('|')
                 .chain(TITLES.split('|'))
@@ -358,10 +367,34 @@ impl NameDetector {
         let next = rest.chars().next();
         let free_end = next.is_none_or(|c| !is_hangul(c) || PARTICLES.contains(c));
         let context = (free_end && self.given.contains(given))
+            || (free_end && self.syllable_score(given) > SYL_THRESHOLD)
+            || self.left_word(text, start)
             || (next == Some('(') && self.age_after.is_match(rest))
             || (self.title_may_follow(rest) && self.titled(rest))
             || self.labeled(text, start);
         context && !self.stopword(&text[start..end])
+    }
+
+    /// Naive-Bayes log-odds that `surname + given` is a person, from the two
+    /// syllables of a two-syllable given name. Learned from KLUE train.
+    fn syllable_score(&self, given: &str) -> f32 {
+        let mut it = given.chars();
+        let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else {
+            return f32::NEG_INFINITY;
+        };
+        SYL_BIAS
+            + self.syl_first.get(&a).copied().unwrap_or(SYL_UNSEEN)
+            + self.syl_second.get(&b).copied().unwrap_or(SYL_UNSEEN)
+    }
+
+    /// The word right before the candidate (one space apart) marks a person:
+    /// "배우 김태희", "가수 이지은".
+    fn left_word(&self, text: &str, start: usize) -> bool {
+        let Some(before) = text[..start].strip_suffix(' ') else {
+            return false;
+        };
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or(before);
+        self.left_words.contains(word)
     }
 
     fn title_may_follow(&self, rest: &str) -> bool {
@@ -442,6 +475,20 @@ impl NameDetector {
                     }
                 }
             }
+            // bare surname + space + title: "박 대통령", "김 의원"
+            let surname_only_end = text[s_end..].chars().next().is_none_or(|c| !is_hangul(c));
+            if slen == 1
+                && surname_only_end
+                && text[s_end..].starts_with(' ')
+                && self.title_may_follow(&text[s_end..])
+                && self.titled(&text[s_end..])
+                && !matches!(
+                    &text[i..s_end],
+                    "이" | "그" | "저" | "전" | "현" | "고" | "모"
+                )
+            {
+                return Some(s_end);
+            }
             // bare surname + 씨 / 모씨 ("모씨" alone means "someone")
             let after = text[s_end..].chars().next();
             if slen == 1
@@ -458,6 +505,35 @@ impl NameDetector {
 
 /// Last characters of the [`LABELS`].
 const LABEL_LAST: &str = "명름함자주인분람eE";
+
+/// FNV-1a: the sets hold short Hangul strings looked up once per word, where
+/// SipHash's DoS resistance buys nothing (the tables are fixed at build time)
+/// and costs a few percent of total scan time.
+#[derive(Default, Clone, Copy)]
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type HashSet<T> = StdHashSet<T, BuildHasherDefault<Fnv>>;
+
+/// Minimum [`NameDetector::syllable_score`] for a bare name (chosen on the
+/// KLUE train split: about 0.95 precision on held-out train sentences).
+const SYL_THRESHOLD: f32 = 1.0;
 
 /// First syllables of particles / suffixes that may follow a bare name.
 const PARTICLES: &str = "이가은는을를의와과도에한랑만께씨님측으";
