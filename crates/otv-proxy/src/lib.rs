@@ -89,10 +89,7 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .fallback(forward)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_caller,
-        ))
+        .layer(middleware::from_fn_with_state(state.clone(), admit))
         // after the layer: probes cannot present a certificate
         .route(
             "/_otv/healthz",
@@ -114,24 +111,47 @@ fn new_request_id() -> String {
     hex::encode(rid)
 }
 
-/// Refuse, and record, requests without a client certificate.
-async fn require_caller(State(st): State<AppState>, req: Request, next: Next) -> Response {
-    if !st.require_client_cert || caller(&req).is_some() {
+/// Refuse, and record, requests that are not worth inspecting: no client
+/// certificate where one is required, or a made-up method. A method can be
+/// any word, so an unknown one could carry data out; it is not logged either.
+async fn admit(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    use axum::http::Method;
+    let known_method = matches!(
+        *req.method(),
+        Method::GET
+            | Method::HEAD
+            | Method::POST
+            | Method::PUT
+            | Method::PATCH
+            | Method::DELETE
+            | Method::OPTIONS
+    );
+    let caller = caller(&req);
+    let (reason, status, msg) = if st.require_client_cert && caller.is_none() {
+        (
+            "no_client_certificate",
+            StatusCode::UNAUTHORIZED,
+            "client certificate required",
+        )
+    } else if !known_method {
+        (
+            "unsupported_method",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "unsupported method",
+        )
+    } else {
         return next.run(req).await;
-    }
+    };
+    let method = known_method.then(|| req.method().as_str());
     let request_id = new_request_id();
     let path = mask_path(&st.masker, req.uri().path(), &mut MaskStats::new());
     let _ = st.audit.append(
         "egress_blocked",
         &request_id,
-        json!({"method": req.method().as_str(), "path": path, "reason": "no_client_certificate"}),
+        json!({"method": method, "path": path, "caller": caller.map(|c| c.to_json()), "reason": reason}),
     );
-    st.metrics.blocked("no_client_certificate");
-    error(
-        StatusCode::UNAUTHORIZED,
-        &request_id,
-        "client certificate required",
-    )
+    st.metrics.blocked(reason);
+    error(status, &request_id, msg)
 }
 
 const HOP_BY_HOP: [HeaderName; 6] = [

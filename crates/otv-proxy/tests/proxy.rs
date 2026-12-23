@@ -358,3 +358,18 @@ async fn base64_attachments_are_inspected_or_blocked() {
     assert!(log.contains("uninspectable_attachment"));
     assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 2);
 }
+
+#[tokio::test]
+async fn unknown_methods_are_refused_and_not_copied_to_the_log() {
+    let h = harness().await;
+    let method = reqwest::Method::from_bytes(b"900101-1234567").unwrap();
+    let r = reqwest::Client::new()
+        .request(method, format!("{}/v1/x", h.proxy))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(log.contains("unsupported_method"));
+    assert!(!log.contains("900101"), "{log}");
+}

@@ -22,14 +22,14 @@
 //! The log never contains raw personal data, only counts per kind.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// Hash used as `prev_hash` of the first entry.
@@ -248,27 +248,35 @@ pub fn verify_with(
 }
 
 fn verify_reader_with(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     mut visit: impl FnMut(usize, &AuditEntry) -> Result<(), AuditError>,
 ) -> Result<VerifyReport, AuditError> {
     let mut prev = GENESIS.to_owned();
     let mut n = 0u64;
     let mut signed = false;
-    for (i, line) in reader.lines().enumerate() {
-        let line = line?;
-        let lineno = i + 1;
-        if line.trim().is_empty() {
-            continue;
+    let mut line = Vec::new();
+    for lineno in 1.. {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
         }
-        let e: AuditEntry =
-            serde_json::from_str(&line).map_err(|source| AuditError::Malformed {
-                line: lineno,
-                source,
-            })?;
         let broken = |reason: String| AuditError::Broken {
             line: lineno,
             reason,
         };
+        if line.pop() != Some(b'\n') {
+            return Err(broken("incomplete last line (write interrupted?)".into()));
+        }
+        let e: AuditEntry =
+            serde_json::from_slice(&line).map_err(|source| AuditError::Malformed {
+                line: lineno,
+                source,
+            })?;
+        // The hash covers the parsed values. Unknown fields, duplicate keys
+        // and spacing do not survive parsing, so compare the bytes as well.
+        if serde_json::to_vec(&e).expect("serializable") != line {
+            return Err(broken("line is not in the form the log writes".into()));
+        }
         if e.seq != n {
             return Err(broken(format!("expected seq {n}, found {}", e.seq)));
         }
@@ -299,6 +307,48 @@ struct State {
     failed: bool,
 }
 
+/// Cut an unfinished last line off the log. Returns it, if there was one.
+///
+/// A crash or power loss during a write leaves such a line. Its request was
+/// never forwarded: that only happens after the whole line is on disk.
+fn take_torn_tail(path: &Path, file: &File) -> std::io::Result<Option<Vec<u8>>> {
+    let mut reader = File::open(path)?;
+    let len = reader.metadata()?.len();
+    let mut window = 4096u64;
+    loop {
+        let from = len.saturating_sub(window);
+        reader.seek(SeekFrom::Start(from))?;
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail)?;
+        let keep = match tail.iter().rposition(|b| *b == b'\n') {
+            Some(i) => i + 1,
+            None if from > 0 => {
+                window *= 4;
+                continue;
+            }
+            None => 0,
+        };
+        let torn = tail.split_off(keep);
+        if torn.is_empty() {
+            return Ok(None);
+        }
+        // keep a copy before cutting: nothing is lost if we stop in between
+        let mut copy = File::create(torn_path(path, len))?;
+        copy.write_all(&torn)?;
+        copy.sync_all()?;
+        file.set_len(len - torn.len() as u64)?;
+        file.sync_all()?;
+        return Ok(Some(torn));
+    }
+}
+
+/// Where the unfinished line of a log of `len` bytes is kept.
+fn torn_path(path: &Path, len: u64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".torn-{len}"));
+    path.with_file_name(name)
+}
+
 /// Writer handle. Verifies the existing chain on open; `Sync`.
 pub struct AuditLog {
     path: PathBuf,
@@ -308,7 +358,8 @@ pub struct AuditLog {
 
 impl AuditLog {
     /// Open (or create) an unsigned log. Refuses to append to a broken chain
-    /// or to a signed log.
+    /// or to a signed log. An unfinished last line, left by a crash during a
+    /// write, is moved to `<file>.torn-<n>` and the recovery is logged.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AuditError> {
         Self::open_with(path.into(), None)
     }
@@ -331,7 +382,9 @@ impl AuditLog {
         let file = opts.open(&path)?;
         // One writer per file: two processes appending would fork the chain.
         file.try_lock().map_err(|_| AuditError::Locked)?;
-        // Verify only after taking the lock, so nobody appends in between.
+        // Only after taking the lock, so nobody appends in between.
+        let len = file.metadata()?.len();
+        let torn = take_torn_tail(&path, &file)?;
         let mut last = None;
         let report = verify_reader_with(BufReader::new(File::open(&path)?), |line, e| {
             if signer.is_some() && e.sig.is_none() {
@@ -353,7 +406,7 @@ impl AuditLog {
                 .map_err(|reason| AuditError::Signature { line, reason })?,
             _ => {}
         }
-        Ok(Self {
+        let log = Self {
             path,
             signer,
             state: Mutex::new(State {
@@ -362,7 +415,17 @@ impl AuditLog {
                 head: report.head_hash,
                 failed: false,
             }),
-        })
+        };
+        if let Some(torn) = torn {
+            let saved_as = torn_path(&log.path, len);
+            let name = saved_as.file_name().unwrap_or_default().to_string_lossy();
+            log.append(
+                "log_recovered",
+                "",
+                json!({"bytes": torn.len(), "saved_as": name}),
+            )?;
+        }
+        Ok(log)
     }
 
     /// Path of the underlying file.
@@ -420,7 +483,6 @@ impl AuditLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn write_three(dir: &tempfile::TempDir) -> PathBuf {
         let p = dir.path().join("audit.jsonl");
@@ -664,5 +726,64 @@ mod tests {
             signer().verifier().key_id(),
             AuditVerifier::from_pem(&key_pair(1).1).unwrap().key_id()
         );
+    }
+
+    /// Replace `from` with `to` once in the file.
+    fn tamper(p: &Path, from: &str, to: &str) {
+        let s = std::fs::read_to_string(p).unwrap();
+        assert!(s.contains(from));
+        std::fs::write(p, s.replacen(from, to, 1)).unwrap();
+    }
+
+    #[test]
+    fn edits_that_parsing_would_ignore_are_detected() {
+        for (from, to) in [
+            // a field the entry type does not know
+            ("{\"seq\":1,", "{\"approved_by\":\"CISO\",\"seq\":1,"),
+            // a duplicate key: the parser keeps the last one, a reader sees the first
+            ("{\"rrn\":1}", "{\"rrn\":0,\"rrn\":1}"),
+            ("\"seq\":1,", "\"seq\": 1,"),
+            ("\n", "\n\n"),
+            ("\n", "\r\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write_three(&dir);
+            tamper(&p, from, to);
+            assert!(verify(&p).is_err(), "{from:?} -> {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_torn_last_line_is_set_aside_and_the_recovery_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_signed(&dir, signer());
+        let torn = "{\"seq\":3,\"ts\":\"20";
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(torn.as_bytes()).unwrap();
+        drop(f);
+        assert!(verify(&p).is_err(), "verification itself never repairs");
+
+        let log = AuditLog::open_signed(&p, signer()).unwrap();
+        log.append("egress", "req-3", json!({})).unwrap();
+        assert_eq!(check(&p).unwrap().entries, 5);
+        let recovery: AuditEntry =
+            serde_json::from_str(std::fs::read_to_string(&p).unwrap().lines().nth(3).unwrap())
+                .unwrap();
+        assert_eq!(recovery.event, "log_recovered");
+        assert_eq!(recovery.detail["bytes"], torn.len());
+        let saved = dir
+            .path()
+            .join(recovery.detail["saved_as"].as_str().unwrap());
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), torn);
+    }
+
+    #[test]
+    fn a_broken_line_that_is_not_the_torn_tail_still_stops_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_three(&dir);
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"{\"seq\":3\n").unwrap();
+        drop(f);
+        assert!(AuditLog::open(&p).is_err());
     }
 }
