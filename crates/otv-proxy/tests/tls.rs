@@ -81,7 +81,7 @@ async fn harness(mutual: bool) -> Harness {
     let state = AppState {
         client: otv_proxy::upstream_client(Duration::from_secs(5)).unwrap(),
         upstream,
-        masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
+        masker: Arc::new(Masker::new(Policy::default()).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         mask_slots: otv_proxy::mask_slots(),
         max_body: 64 * 1024,

@@ -24,6 +24,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use crate::mask::{MaskStats, Masker};
+use crate::restore::Markers;
 
 /// Encodings nested deeper than this are refused.
 const MAX_DEPTH: usize = 4;
@@ -56,6 +57,9 @@ pub struct Inspection {
     pub decoded: usize,
     /// Values forwarded without inspection.
     pub opaque: usize,
+    /// Set to number the markers of kinds in restore mode; `None` where no
+    /// answer will be restored.
+    pub markers: Option<Markers>,
     depth: usize,
 }
 
@@ -203,11 +207,11 @@ impl Masker {
         ins: &mut Inspection,
     ) -> Result<String, Uninspectable> {
         if !may_hold_encoded(text) {
-            return Ok(self.mask_value(label, text, &mut ins.stats));
+            return Ok(self.mask_value(label, text, &mut ins.stats, ins.markers.as_mut()));
         }
         // Keys and tokens are base64 themselves: take them out first, or a
         // private key would count as an attachment.
-        let text = &self.mask_secrets(label, text, &mut ins.stats);
+        let text = &self.mask_secrets(label, text, &mut ins.stats, ins.markers.as_mut());
         // Pieces are either text still to be masked, or bytes to leave alone.
         let mut out = String::with_capacity(text.len());
         let mut pending = String::new();
@@ -243,7 +247,7 @@ impl Masker {
             }
         }
         self.inspect_runs(&text[last..], &mut pending, &mut out, ins)?;
-        out.push_str(&self.mask_value(label, &pending, &mut ins.stats));
+        out.push_str(&self.mask_value(label, &pending, &mut ins.stats, ins.markers.as_mut()));
         Ok(out)
     }
 
@@ -282,7 +286,7 @@ impl Masker {
                 }
             }
             Value::Number(_) | Value::Null | Value::Bool(_) => {
-                self.mask_json_field(label, value, &mut ins.stats)
+                self.mask_json_field(label, value, &mut ins.stats, ins.markers.as_mut())
             }
         }
         Ok(())
@@ -404,7 +408,7 @@ impl Masker {
             return Err(Uninspectable);
         }
         ins.opaque += 1;
-        out.push_str(&self.mask_text(pending, &mut ins.stats));
+        out.push_str(&self.mask_value(None, pending, &mut ins.stats, ins.markers.as_mut()));
         pending.clear();
         out.push_str(raw);
         Ok(())
@@ -465,7 +469,7 @@ mod tests {
     }
 
     fn masker() -> Masker {
-        Masker::new(Policy::default(), None).unwrap()
+        Masker::new(Policy::default()).unwrap()
     }
 
     fn text(s: &str) -> Result<(String, Inspection), Uninspectable> {
@@ -663,5 +667,34 @@ mod tests {
                 "password": "[REDACTED:SECRET]", "비밀번호": "[REDACTED:SECRET]", "note": "password"})
         );
         assert_eq!(ins.stats[&PiiKind::Secret], 3);
+    }
+
+    #[test]
+    fn restore_mode_numbers_values_across_the_whole_request() {
+        let m = Masker::new(Policy::uniform(crate::MaskMode::Restore)).unwrap();
+        let mut v = json!({"messages": [
+            {"content": "고객 홍길동(010-1234-5678)과 차주 김민지"},
+            {"content": "홍길동 고객에게 010 1234 5678로 안내"}]});
+        let mut ins = Inspection {
+            markers: Some(Markers::default()),
+            ..Default::default()
+        };
+        m.inspect_json(&mut v, &mut ins).unwrap();
+        assert_eq!(
+            v,
+            json!({"messages": [
+                {"content": "고객 [REDACTED:NAME_1]([REDACTED:PHONE_2])과 차주 [REDACTED:NAME_3]"},
+                {"content": "[REDACTED:NAME_1] 고객에게 [REDACTED:PHONE_2]로 안내"}]})
+        );
+        // a second pass finds nothing new
+        let before = v.clone();
+        m.inspect_json(&mut v, &mut ins).unwrap();
+        assert_eq!(v, before);
+        assert_eq!(ins.markers.unwrap().len(), 3);
+        // without a table (URL, headers) there are no numbers
+        assert_eq!(
+            m.mask_text("고객 홍길동", &mut MaskStats::new()),
+            "고객 [REDACTED:NAME]"
+        );
     }
 }

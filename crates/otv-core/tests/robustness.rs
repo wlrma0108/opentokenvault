@@ -10,7 +10,7 @@ use proptest::prelude::*;
 /// Compiling the rules takes longer than using them: share one instance.
 fn masker() -> &'static Masker {
     static M: OnceLock<Masker> = OnceLock::new();
-    M.get_or_init(|| Masker::new(Policy::default(), None).unwrap())
+    M.get_or_init(|| Masker::new(Policy::default()).unwrap())
 }
 
 fn detector() -> &'static Detector {

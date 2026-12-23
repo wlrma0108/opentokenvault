@@ -93,7 +93,7 @@ impl SecretDetector {
             )),
             field: re(&format!(r"(?:(?i:{LABELS_EN})|{LABELS_KO})$")),
             placeholder: re(
-                r"^(?::.*|\$[{(].*|\$[A-Za-z_]+|\{.*|<.*|%[A-Za-z_]+%|[*•xX.#_-]+|tok_[a-z_]+_.*|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?:/[\w.-]+){2,}/?|https?://.*)$",
+                r"^(?::.*|\$[{(].*|\$[A-Za-z_]+|\{.*|<.*|%[A-Za-z_]+%|[*•xX.#_-]+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|(?:/[\w.-]+){2,}/?|https?://.*)$",
             ),
             code: re(
                 r"^(?:[A-Za-z_][A-Za-z_.:]{3,}\([\w.,:&*]*\)*|&(?:mut|str|self|'|\[).*|&[A-Za-z_]+[0-9]?|&?[A-Z]\w*<.*|__\w+|_[a-z]+(?:_[a-z0-9]+)+|\w*\[.*|[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)+(?:\W.*)?|(?:process|os|env|System|self|this|config|settings)\..*)$",

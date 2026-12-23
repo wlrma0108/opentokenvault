@@ -41,18 +41,17 @@ async fn harness() -> Harness {
 }
 
 async fn harness_with(max_body: usize) -> Harness {
-    let upstream = spawn(
-        Router::new()
-            .route("/redirect", axum::routing::post(redirector))
-            .fallback(echo),
-    )
-    .await;
+    harness_for(max_body, Policy::default(), Router::new().fallback(echo)).await
+}
+
+async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harness {
+    let upstream = spawn(upstream.route("/redirect", axum::routing::post(redirector))).await;
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
     let state = AppState {
         client: otv_proxy::upstream_client(std::time::Duration::from_secs(5)).unwrap(),
         upstream,
-        masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
+        masker: Arc::new(Masker::new(policy).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         mask_slots: otv_proxy::mask_slots(),
         max_body,
@@ -419,4 +418,97 @@ async fn a_key_for_the_upstream_passes_only_in_its_own_parameter() {
     let all = resp.text().await.unwrap();
     assert_eq!(all.matches(&key).count(), 1, "{all}");
     assert!(all.contains(&format!("key={key}")), "{all}");
+}
+
+/// A model that answers with the text it was sent.
+async fn chat(headers: HeaderMap, body: Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    assert!(
+        headers
+            .get("accept-encoding")
+            .is_none_or(|v| v == "identity"),
+        "a compressed answer could not be restored"
+    );
+    let req: Value = serde_json::from_slice(&body).unwrap();
+    let text = req["text"].as_str().unwrap().to_owned();
+    if req["stream"] != true {
+        return axum::Json(json!({"n": 1, "content": [{"type": "text", "text": text}]}))
+            .into_response();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let events = chars.chunks(5).map(|c| {
+        let d = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": c.iter().collect::<String>()}});
+        Ok::<_, std::io::Error>(format!("event: content_block_delta\ndata: {d}\n\n"))
+    });
+    let events: Vec<_> = events
+        .chain([Ok(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned(),
+        )])
+        .collect();
+    let body = axum::body::Body::from_stream(futures_util::stream::iter(events));
+    ([("content-type", "text/event-stream; charset=utf-8")], body).into_response()
+}
+
+#[tokio::test]
+async fn restore_mode_gives_the_caller_the_originals_back() {
+    let policy = Policy::uniform(otv_core::MaskMode::Restore);
+    let h = harness_for(64 * 1024, policy, Router::new().fallback(chat)).await;
+    let text = "고객 홍길동(010-1234-5678)과 차주 김민지";
+    let post = |stream: bool| {
+        reqwest::Client::new()
+            .post(format!("{}/v1/messages", h.proxy))
+            .header("accept-encoding", "gzip, br")
+            .json(&json!({"stream": stream, "text": text}))
+            .send()
+    };
+    let answer: Value = post(false).await.unwrap().json().await.unwrap();
+    assert_eq!(
+        answer,
+        json!({"n": 1, "content": [{"type": "text", "text": text}]})
+    );
+
+    let stream = post(true).await.unwrap().text().await.unwrap();
+    let joined: String = stream
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v["delta"]["text"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(joined, text);
+    assert!(stream.contains("message_stop"));
+
+    let log = std::fs::read_to_string(&h.audit_path).unwrap();
+    assert!(
+        log.contains("\"restorable\":3") && !log.contains("홍길동"),
+        "{log}"
+    );
+}
+
+/// The upstream sees numbers, never the values, and another request cannot
+/// ask for them.
+#[tokio::test]
+async fn originals_live_for_one_request_only() {
+    let h = harness_for(
+        64 * 1024,
+        Policy::uniform(otv_core::MaskMode::Restore),
+        Router::new().fallback(echo_text),
+    )
+    .await;
+    let send = |body: &'static str| {
+        let req = reqwest::Client::new()
+            .post(format!("{}/x", h.proxy))
+            .body(body);
+        async { req.send().await.unwrap().text().await.unwrap() }
+    };
+    assert_eq!(send("고객 홍길동").await, "24:고객 홍길동");
+    assert_eq!(
+        send("이전 [REDACTED:NAME_1]").await,
+        "24:이전 [REDACTED:NAME_1]"
+    );
+}
+
+/// Length of what arrived, then what arrived.
+async fn echo_text(body: String) -> String {
+    format!("{}:{body}", body.len())
 }

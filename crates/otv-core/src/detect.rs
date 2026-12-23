@@ -214,7 +214,7 @@ impl Detector {
             card_context: Regex::new(r"(?i)카드 ?번호|card ?(?:no|num|number)(?-u:\b)").expect("valid regex"),
             account_context: Regex::new(
                 // Latin keywords must stand alone: "bank" inside "x@bank.co.kr", our own
-                // "[REDACTED:ACCOUNT]" marker or a "tok_account_…" token is not context.
+                // "[REDACTED:ACCOUNT]" marker is not context.
                 r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
             )
             .expect("valid regex"),
@@ -436,7 +436,11 @@ impl Detector {
             // a real identifier that overlaps it.
             let mut pos = 0;
             while let Some(m) = re.find_at(text, pos) {
-                let (start, end) = (m.start(), m.end());
+                // "홍길동(010-…)": that bracket is not part of the number
+                let open = kind == PiiKind::Phone
+                    && m.as_str().starts_with('(')
+                    && !m.as_str().contains(')');
+                let (start, end) = (m.start() + usize::from(open), m.end());
                 let ok = digit_boundaries(text, start, end)
                     && (kind != PiiKind::Address || address_edges_ok(text, start, end))
                     && (kind != PiiKind::Phone
@@ -537,7 +541,7 @@ fn json_escape(s: &str) -> Option<(char, usize)> {
 }
 
 /// Canonical form of `s` (see module docs). Used by the masker so partial
-/// masking and tokenization see the same value the detector validated.
+/// masking sees the same value the detector validated.
 pub fn normalize(s: &str) -> String {
     Normalized::new(s).text.into_owned()
 }

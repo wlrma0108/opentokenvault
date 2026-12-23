@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use otv_core::vault::Kek;
-use otv_core::{audit, AuditSigner, AuditVerifier, MaskMode, MaskStats, Masker, Policy, Vault};
+use otv_core::{audit, AuditSigner, AuditVerifier, MaskMode, MaskStats, Masker, Policy};
 use otv_proxy::{router, upstream_client, AppState};
 
 #[derive(Parser)]
@@ -24,7 +23,7 @@ struct Cli {
 enum Mode {
     Redact,
     Partial,
-    Tokenize,
+    Restore,
 }
 
 impl From<Mode> for MaskMode {
@@ -32,7 +31,7 @@ impl From<Mode> for MaskMode {
         match m {
             Mode::Redact => MaskMode::Redact,
             Mode::Partial => MaskMode::Partial,
-            Mode::Tokenize => MaskMode::Tokenize,
+            Mode::Restore => MaskMode::Restore,
         }
     }
 }
@@ -133,10 +132,6 @@ enum Cmd {
         /// Upstream request timeout in seconds (LLM calls can be slow).
         #[arg(long, env = "OTV_TIMEOUT_SECS", default_value_t = 300)]
         timeout_secs: u64,
-        /// Allow `tokenize` with in-memory keys. Tokens then die with the
-        /// process and differ between replicas, so this is for demos only.
-        #[arg(long, env = "OTV_ALLOW_EPHEMERAL_VAULT")]
-        allow_ephemeral_vault: bool,
         /// Forward images, PDFs and other binary attachments although their
         /// content cannot be inspected. Each one is counted in the audit log.
         #[arg(long, env = "OTV_ALLOW_BINARY_ATTACHMENTS")]
@@ -211,18 +206,6 @@ fn check_upstream(raw: &str) -> Result<String, Box<dyn std::error::Error>> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-fn demo_vault() -> Arc<Vault> {
-    // MVP: ephemeral keys. Production wiring goes through a KMS/HSM.
-    let mut idx = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut idx);
-    Arc::new(Vault::new(Kek::generate(), idx))
-}
-
-fn tokenizes(policy: &Policy) -> bool {
-    policy.default == MaskMode::Tokenize
-        || policy.overrides.values().any(|m| *m == MaskMode::Tokenize)
-}
-
 /// Ctrl-C locally, SIGTERM from Docker/Kubernetes: stop accepting, finish
 /// in-flight requests (their audit lines are already written).
 async fn shutdown_signal() {
@@ -245,16 +228,6 @@ async fn shutdown_signal() {
         () = term => {},
     }
     tracing::info!("shutdown signal received; draining");
-}
-
-fn masker(policy: Policy) -> Result<Masker, Box<dyn std::error::Error>> {
-    let tokenizes = tokenizes(&policy);
-    if tokenizes {
-        tracing::warn!(
-            "tokenize mode: reversible tokens will leave the network; ensure policy approval"
-        );
-    }
-    Ok(Masker::new(policy, tokenizes.then(demo_vault))?)
 }
 
 async fn echo(
@@ -312,7 +285,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             policy,
             max_body,
             timeout_secs,
-            allow_ephemeral_vault,
             allow_binary_attachments,
             tls,
         } => {
@@ -327,14 +299,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             check_listen(listen, tls_config.is_some(), tls.allow_plaintext)?;
             let upstream = check_upstream(&upstream)?;
             let policy = policy.load()?;
-            if tokenizes(&policy) && !allow_ephemeral_vault {
-                return Err(
-                    "tokenize needs a persistent vault, which is not implemented yet; \
-                    tokens from in-memory keys die with the process and differ per replica. \
-                    Pass --allow-ephemeral-vault for a demo."
-                        .into(),
-                );
-            }
             let audit = Arc::new(match &audit_key {
                 Some(path) => {
                     let signer = AuditSigner::from_pem(&read_key(path)?)?;
@@ -346,7 +310,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState {
                 client: upstream_client(Duration::from_secs(timeout_secs))?,
                 upstream: upstream.clone(),
-                masker: Arc::new(masker(policy)?),
+                masker: Arc::new(Masker::new(policy)?),
                 audit: audit.clone(),
                 mask_slots: otv_proxy::mask_slots(),
                 max_body,
@@ -375,7 +339,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let mut stats = MaskStats::new();
-            print!("{}", masker(policy.load()?)?.mask_text(&input, &mut stats));
+            print!(
+                "{}",
+                Masker::new(policy.load()?)?.mask_text(&input, &mut stats)
+            );
             eprintln!("masked: {}", serde_json::to_string(&stats)?);
         }
         Cmd::VerifyAudit {

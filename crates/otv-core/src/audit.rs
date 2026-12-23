@@ -188,8 +188,8 @@ impl AuditEntry {
             detail: &self.detail,
             prev_hash: &self.prev_hash,
         };
-        // serde_json with the default (BTreeMap-backed) Map serializes object
-        // keys in sorted order, which makes this encoding canonical.
+        // `append` sorted the keys of `detail`; other orders in a file were
+        // not written by it and change the hash.
         let bytes = serde_json::to_vec(&input).expect("serializable");
         hex::encode(Sha256::digest(bytes))
     }
@@ -438,8 +438,10 @@ impl AuditLog {
         &self,
         event: &str,
         request_id: &str,
-        detail: Value,
+        mut detail: Value,
     ) -> Result<AuditEntry, AuditError> {
+        // sorted keys make the encoding canonical
+        detail.sort_all_objects();
         let mut st = self.state.lock().expect("audit mutex poisoned");
         if st.failed {
             return Err(AuditError::Failed);
@@ -785,5 +787,22 @@ mod tests {
         f.write_all(b"{\"seq\":3\n").unwrap();
         drop(f);
         assert!(AuditLog::open(&p).is_err());
+    }
+
+    /// Logs written before serde_json kept insertion order, and verifiers in
+    /// other languages, rely on sorted keys.
+    #[test]
+    fn keys_are_sorted_whatever_order_the_caller_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.append("e", "r", serde_json::json!({"b": {"z": 1, "a": 2}, "a": 0}))
+            .unwrap();
+        let line = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            line.contains(r#""detail":{"a":0,"b":{"a":2,"z":1}}"#),
+            "{line}"
+        );
+        verify(&path).unwrap();
     }
 }

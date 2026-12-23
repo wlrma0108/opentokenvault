@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+mod answer;
 pub mod metrics;
 pub mod tls;
 
@@ -38,7 +39,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use otv_core::{AuditLog, Inspection, MaskStats, Masker, Uninspectable};
+use otv_core::{AuditLog, Inspection, Markers, MaskStats, Masker, Uninspectable};
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -319,6 +320,9 @@ fn mask_body(
         return Ok((Vec::new(), "empty", ins));
     }
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::NotText)?;
+    if masker.policy().restores() {
+        ins.markers = Some(Markers::above(text));
+    }
     if ctype.starts_with("application/x-www-form-urlencoded") {
         let out = mask_query(masker, text, &mut ins)?;
         return Ok((out.into_bytes(), "form", ins));
@@ -418,7 +422,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let slot = st.mask_slots.acquire().await.expect("never closed");
     let masked = tokio::task::spawn_blocking(move || mask_body(&masker, &ctype, &bytes, ins)).await;
     drop(slot);
-    let (out_body, body_kind, ins) = match masked {
+    let (out_body, body_kind, mut ins) = match masked {
         Ok(Ok(m)) => m,
         Ok(Err(Refusal::Attachment)) => return refuse_attachment(),
         Ok(Err(refusal)) => {
@@ -453,6 +457,15 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
     };
 
+    let markers = ins.markers.take().filter(|m| !m.is_empty());
+    if markers.is_some() {
+        // a compressed answer could not be restored
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            header::HeaderValue::from_static("identity"),
+        );
+    }
+
     // Audit first; if it fails, nothing leaves (fail closed).
     let detail = json!({
         "method": parts.method.as_str(),
@@ -463,6 +476,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "bytes_out": out_body.len(),
         "masked": {"body": ins.stats, "url": url_ins.stats, "headers": header_stats},
         "encoded": {"decoded": ins.decoded + url_ins.decoded, "uninspected": ins.opaque + url_ins.opaque},
+        "restorable": markers.as_ref().map_or(0, Markers::len),
         "policy": st.masker.policy(),
     });
     if let Err(e) = st.audit.append("egress", &request_id, detail) {
@@ -507,7 +521,22 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let status = resp.status();
     let mut rh = resp.headers().clone();
     strip_hop_by_hop(&mut rh);
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let body = match markers {
+        None => Body::from_stream(resp.bytes_stream()),
+        Some(markers) => match answer::restored(resp, &mut rh, markers).await {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::warn!(%request_id, error = %e, "upstream error");
+                st.metrics.upstream_error();
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    &request_id,
+                    "upstream answer was cut off",
+                );
+            }
+        },
+    };
+    let mut out = Response::new(body);
     *out.status_mut() = status;
     *out.headers_mut() = rh;
     out.headers_mut().insert(

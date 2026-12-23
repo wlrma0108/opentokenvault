@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 fn main() -> io::Result<()> {
     let as_body = std::env::args().nth(1).as_deref() == Some("--json");
     let d = Detector::new();
-    let masker = Masker::new(Policy::default(), None).expect("redact needs no vault");
+    let masker = Masker::new(Policy::default()).expect("redact needs no vault");
     let stdin = io::stdin();
     let mut out = BufWriter::new(io::stdout().lock());
     for line in stdin.lock().lines() {

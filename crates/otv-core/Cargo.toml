@@ -1,6 +1,6 @@
 [package]
 name = "otv-core"
-description = "OpenTokenVault core: Korean financial PII detection, masking, vault tokenization, tamper-evident audit log"
+description = "OpenTokenVault core: Korean financial PII detection, masking, request-scoped restoring, tamper-evident audit log"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-aes-gcm.workspace = true
-hmac.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true
 rand.workspace = true
