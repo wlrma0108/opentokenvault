@@ -53,6 +53,8 @@ pub struct AppState {
     pub masker: Arc<Masker>,
     /// Audit log.
     pub audit: Arc<AuditLog>,
+    /// Bodies being masked at the same time ([`mask_slots`]).
+    pub mask_slots: Arc<tokio::sync::Semaphore>,
     /// Maximum request body size in bytes.
     pub max_body: usize,
     /// Forward binary attachments (images, PDFs) without inspecting them.
@@ -61,6 +63,12 @@ pub struct AppState {
     pub require_client_cert: bool,
     /// Counters exposed at `/_otv/metrics`.
     pub metrics: Arc<metrics::Metrics>,
+}
+
+/// One masking slot per core.
+pub fn mask_slots() -> Arc<tokio::sync::Semaphore> {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    Arc::new(tokio::sync::Semaphore::new(cores))
 }
 
 /// HTTP client with the proxy's security defaults: no redirects (a 3xx is
@@ -267,6 +275,51 @@ fn error(status: StatusCode, request_id: &str, msg: &str) -> Response {
         .into_response()
 }
 
+/// Why a body was not forwarded.
+enum Refusal {
+    NotText,
+    UnparsableJson,
+    Attachment,
+}
+
+impl From<Uninspectable> for Refusal {
+    fn from(_: Uninspectable) -> Self {
+        Refusal::Attachment
+    }
+}
+
+/// Mask a request body. Returns the new body, its kind and the totals.
+fn mask_body(
+    masker: &Masker,
+    ctype: &str,
+    bytes: &[u8],
+    mut ins: Inspection,
+) -> Result<(Vec<u8>, &'static str, Inspection), Refusal> {
+    if bytes.is_empty() {
+        return Ok((Vec::new(), "empty", ins));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::NotText)?;
+    if ctype.starts_with("application/x-www-form-urlencoded") {
+        let out = mask_query(masker, text, &mut ins)?;
+        return Ok((out.into_bytes(), "form", ins));
+    }
+    if let Ok(mut v) = serde_json::from_str::<Value>(text) {
+        masker.inspect_json(&mut v, &mut ins)?;
+        let out = serde_json::to_vec(&v).expect("serializable");
+        return Ok((out, "json", ins));
+    }
+    // A JSON body we cannot parse (malformed, or nested past the parser's
+    // depth limit) cannot be inspected field by field: refuse it.
+    let looks_json = ctype.contains("json")
+        || (ctype.is_empty() || ctype.starts_with("application/octet-stream"))
+            && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
+    if looks_json {
+        return Err(Refusal::UnparsableJson);
+    }
+    let out = masker.inspect_text(text, &mut ins)?;
+    Ok((out.into_bytes(), "text", ins))
+}
+
 async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let request_id = new_request_id();
     let caller = caller(&req).map(|c| c.to_json());
@@ -330,73 +383,54 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
     };
 
-    let mut ins = inspection();
-    let (masked_body, body_kind) = if bytes.is_empty() {
-        (Ok(Vec::new()), "empty")
-    } else {
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+    // Masking is pure CPU work, so it runs off the async workers: one large
+    // body must not hold up health checks and other callers. The slots keep
+    // many large bodies from starting more threads than there are cores.
+    let ctype = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes_in = bytes.len();
+    let ins = inspection();
+    let masker = st.masker.clone();
+    let slot = st.mask_slots.acquire().await.expect("never closed");
+    let masked = tokio::task::spawn_blocking(move || mask_body(&masker, &ctype, &bytes, ins)).await;
+    drop(slot);
+    let (out_body, body_kind, ins) = match masked {
+        Ok(Ok(m)) => m,
+        Ok(Err(Refusal::Attachment)) => return refuse_attachment(),
+        Ok(Err(refusal)) => {
+            let (reason, status, msg) = match refusal {
+                Refusal::NotText => (
+                    "non_text_body",
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "non-text body cannot be inspected",
+                ),
+                _ => (
+                    "unparsable_json",
+                    StatusCode::BAD_REQUEST,
+                    "JSON body could not be parsed for inspection",
+                ),
+            };
             let _ = st.audit.append(
                 "egress_blocked",
                 &request_id,
-                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "non_text_body"}),
+                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": reason}),
             );
-            st.metrics.blocked("non_text_body");
-            return error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                &request_id,
-                "non-text body cannot be inspected",
-            );
-        };
-        let ctype = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let looks_json = ctype.contains("json")
-            || (ctype.is_empty() || ctype.starts_with("application/octet-stream"))
-                && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['));
-        if ctype.starts_with("application/x-www-form-urlencoded") {
-            (
-                mask_query(&st.masker, text, &mut ins).map(String::into_bytes),
-                "form",
-            )
-        } else {
-            match serde_json::from_str::<Value>(text) {
-                Ok(mut v) => (
-                    st.masker
-                        .inspect_json(&mut v, &mut ins)
-                        .map(|()| serde_json::to_vec(&v).expect("serializable")),
-                    "json",
-                ),
-                // A JSON body we cannot parse (malformed, or nested past the
-                // parser's depth limit) may hide identifiers in `\uXXXX`
-                // escapes that text matching cannot see: refuse it.
-                Err(_) if looks_json => {
-                    let _ = st.audit.append(
-                        "egress_blocked",
-                        &request_id,
-                        json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "unparsable_json"}),
-                    );
-                    st.metrics.blocked("unparsable_json");
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        &request_id,
-                        "JSON body could not be parsed for inspection",
-                    );
-                }
-                Err(_) => (
-                    st.masker
-                        .inspect_text(text, &mut ins)
-                        .map(String::into_bytes),
-                    "text",
-                ),
-            }
+            st.metrics.blocked(reason);
+            return error(status, &request_id, msg);
         }
-    };
-
-    let Ok(out_body) = masked_body else {
-        return refuse_attachment();
+        // the masker panicked: nothing was inspected, so nothing leaves
+        Err(_) => {
+            st.metrics.blocked("internal_error");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &request_id,
+                "inspection failed",
+            );
+        }
     };
 
     // Audit first; if it fails, nothing leaves (fail closed).
@@ -405,7 +439,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "caller": caller,
         "path": path_only, // already masked; query string omitted entirely
         "body_kind": body_kind,
-        "bytes_in": bytes.len(),
+        "bytes_in": bytes_in,
         "bytes_out": out_body.len(),
         "masked": {"body": ins.stats, "url": url_ins.stats, "headers": header_stats},
         "encoded": {"decoded": ins.decoded + url_ins.decoded, "uninspected": ins.opaque + url_ins.opaque},

@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -172,6 +173,25 @@ def prf(cnt):
     return p, r
 
 
+def leaks(rows, binary):
+    """Per form and kind: how many values are still readable in what the proxy
+    would send. Undoes escapes and jamo first, as the receiver would."""
+    payload = "".join(json.dumps(r["body"], ensure_ascii=False) + "\n" for r in rows)
+    p = subprocess.run([binary, "--json"], input=payload.encode(), capture_output=True, check=True)
+    out = {}
+    for r, line in zip(rows, p.stdout.decode().splitlines(), strict=True):
+        sent = json.loads(line)
+        for m in (sent or {}).get("messages", []):
+            for c in m.get("tool_calls", []):
+                c["function"]["arguments"] = json.loads(c["function"]["arguments"])
+        sent = unicodedata.normalize("NFC", json.dumps(sent, ensure_ascii=False))
+        for kind, value in r["gold"].items():
+            c = out.setdefault(r["form"], {}).setdefault(kind, {"n": 0, "leaked": 0})
+            c["n"] += 1
+            c["leaked"] += json.dumps(value, ensure_ascii=False)[1:-1] in sent
+    return out
+
+
 def load(path):
     with open(path, encoding="utf-8") as f:
         return [json.loads(l) for l in f]
@@ -183,12 +203,18 @@ def main():
     ap.add_argument("--otv", default=str(HERE.parents[1] / "target/release/otv-scan"))
     ap.add_argument("--systems", default="otv,presidio,koreanpii")
     ap.add_argument("--label", default="run")
-    ap.add_argument("--sets", default="inject,ids,names,nsmc")
+    ap.add_argument("--sets", default="inject,ids,names,nsmc,forms")
     a = ap.parse_args()
     d = HERE / "out" / a.phase
     results = {}
     for setname in a.sets.split(","):
         rows = load(d / f"{setname}.jsonl")
+        if setname == "forms":  # the proxy's own path, so OTV only
+            results["forms/otv"] = leaks(rows, a.otv)
+            print(f"\n## forms / otv: share of values still readable ({len(rows)} bodies)")
+            for form, kinds in results["forms/otv"].items():
+                print(f"  {form:12s}", {k: round(c["leaked"] / c["n"], 3) for k, c in kinds.items()})
+            continue
         cats = {
             "inject": ["rrn", "phone", "card", "email", "address"],
             "ids": IDS,

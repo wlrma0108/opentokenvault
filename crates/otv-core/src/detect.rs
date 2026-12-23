@@ -158,6 +158,7 @@ pub struct Detector {
     card: Regex,
     phone: Regex,
     email: Regex,
+    card_context: Regex,
     account_context: Regex,
     passport_context: Regex,
     license_context: Regex,
@@ -201,6 +202,7 @@ impl Detector {
                 r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
             )
             .expect("valid regex"),
+            card_context: Regex::new(r"(?i)카드 ?번호|card ?(?:no|num|number)(?-u:\b)").expect("valid regex"),
             account_context: Regex::new(
                 // Latin keywords must stand alone: "bank" inside "x@bank.co.kr", our own
                 // "[REDACTED:ACCOUNT]" marker or a "tok_account_…" token is not context.
@@ -261,6 +263,7 @@ impl Detector {
             || self.passport_context.is_match(&label)
             || self.license_context.is_match(&label)
             || self.business_context.is_match(&label)
+            || self.card_context.is_match(&label)
             || self.names.is_label(&label))
         .then_some(label)
     }
@@ -333,7 +336,7 @@ impl Detector {
                 continue;
             }
             if kind == PiiKind::CardNumber {
-                scan_cards(text, &chains, &mut accepted);
+                scan_cards(text, &self.card_context, &chains, &mut accepted);
                 continue;
             }
             if kind == PiiKind::AccountNumber {
@@ -741,11 +744,11 @@ fn scan_layouts(
 /// digits. Working on whole groups avoids two problems of a plain greedy
 /// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
 /// reporting a window inside a longer reference number.
-fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
+fn scan_cards(text: &str, label: &Regex, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
     for groups in chains {
         let mut i = 0;
         while i < groups.len() {
-            i = match first_card_from(text, groups, i, accepted) {
+            i = match first_card_from(text, label, groups, i, accepted) {
                 Some((j, f)) => {
                     accepted.push(f);
                     j + 1
@@ -760,6 +763,7 @@ fn scan_cards(text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepte
 /// following number is never glued on). Returns `(j, finding)`.
 fn first_card_from(
     text: &str,
+    label: &Regex,
     groups: &[(usize, usize)],
     i: usize,
     accepted: &Accepted,
@@ -774,7 +778,9 @@ fn first_card_from(
         if ndigits >= 12
             && card_layout_ok(&groups[i..=j])
             && one_number(text, &groups[i..=j])
-            && card_ok(&text[start..end])
+            && (card_ok(&text[start..end])
+                // behind "카드번호" the issuer prefix need not be a known one
+                || luhn_ok(&digits(&text[start..end])) && Detector::has_context(label, text, start))
             && !accepted.overlaps(start, end)
         {
             return Some((

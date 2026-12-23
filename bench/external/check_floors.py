@@ -36,5 +36,14 @@ for sub, c in ids["sub_recall"].items():
 fp = sum(c.get("fp", 0) for c in nsmc.values())
 if fp > 10:  # the 5 known hits are real e-mails / an address in reviews
     bad.append(f"nsmc findings {fp} > 10")
+# request bodies: share of values still readable in what leaves the proxy
+ceilings = {"name": 0.05, "card": 0.0, "business_number": 0.0}
+for form, kinds in r["forms/otv"].items():
+    for k, c in kinds.items():
+        ceiling = ceilings.get(k, 0.0)
+        if form == "spreadsheet":  # no field name next to the value
+            ceiling = {"name": 0.25, "card": 0.12, "business_number": 0.05}.get(k, 0.0)
+        if c["leaked"] / c["n"] > ceiling:
+            bad.append(f"{form} {k}: leaked {c['leaked'] / c['n']:.3f} (ceiling {ceiling})")
 print("\n".join(bad) or "external floors OK")
 sys.exit(1 if bad else 0)

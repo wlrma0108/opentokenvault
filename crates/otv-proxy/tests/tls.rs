@@ -83,6 +83,7 @@ async fn harness(mutual: bool) -> Harness {
         upstream,
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
+        mask_slots: otv_proxy::mask_slots(),
         max_body: 64 * 1024,
         allow_binary: false,
         require_client_cert: mutual,

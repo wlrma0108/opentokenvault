@@ -368,13 +368,19 @@ impl NameDetector {
         let rest = &text[end..];
         let next = rest.chars().next();
         let free_end = next.is_none_or(|c| !is_hangul(c) || PARTICLES.contains(c));
+        let labeled = self.labeled(text, start);
+        // "고객명: 이미숙": behind a label, a known given name outweighs the
+        // stop word that the name begins with (이미)
+        if labeled && next.is_none_or(|c| !is_hangul(c)) && self.given.contains(given) {
+            return true;
+        }
         let context = (free_end && self.given.contains(given))
             || (free_end && self.syllable_score(given) > SYL_THRESHOLD)
             || self.left_word(text, start)
             || (next == Some('(') && self.age_after.is_match(rest))
             || (self.title_may_follow(rest) && self.titled(rest))
             // A quoted value is the whole name, or none: "신용조회" is no 신용조.
-            || (self.labeled(text, start)
+            || (labeled
                 && (next.is_none_or(|c| !is_hangul(c)) || !text[..start].ends_with(['"', '\''])));
         context && !self.stopword(&text[start..end])
     }

@@ -598,6 +598,8 @@ mod tests {
             ("customerName", json!("홍길동")),
             ("고객명", json!("홍길동")),
             ("names", json!(["홍길동", "김민지"])),
+            ("고객명", json!("강서준")), // 강서 is a stop word
+            ("cardNumber", json!("3594416405701917")), // no known issuer
             ("계좌번호", json!("110-123-456789")),
             ("계좌번호", json!(110123456789u64)),
             ("bankAccount", json!("110-123-456789")),
@@ -619,6 +621,8 @@ mod tests {
     fn field_names_do_not_mask_ordinary_values() {
         let v = json!({
             "name": "신용조회",
+            "고객명": "이상 없음",
+            "cardNumber": "3594416405701918",
             "tool_name": "get_weather",
             "function": {"name": "이자율계산", "description": "계좌 안내"},
             "account": {"id": 12, "type": "예금"},

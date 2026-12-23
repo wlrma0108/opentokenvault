@@ -37,6 +37,10 @@ async fn redirector() -> axum::response::Redirect {
 }
 
 async fn harness() -> Harness {
+    harness_with(64 * 1024).await
+}
+
+async fn harness_with(max_body: usize) -> Harness {
     let upstream = spawn(
         Router::new()
             .route("/redirect", axum::routing::post(redirector))
@@ -50,7 +54,8 @@ async fn harness() -> Harness {
         upstream,
         masker: Arc::new(Masker::new(Policy::default(), None).unwrap()),
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
-        max_body: 64 * 1024,
+        mask_slots: otv_proxy::mask_slots(),
+        max_body,
         allow_binary: false,
         require_client_cert: false,
         metrics: Default::default(),
@@ -372,4 +377,28 @@ async fn unknown_methods_are_refused_and_not_copied_to_the_log() {
     let log = std::fs::read_to_string(&h.audit_path).unwrap();
     assert!(log.contains("unsupported_method"));
     assert!(!log.contains("900101"), "{log}");
+}
+
+/// The test runtime has one thread, so masking on it would hold up every
+/// other request for as long as it takes.
+#[tokio::test]
+async fn masking_a_large_body_does_not_hold_up_other_requests() {
+    let h = harness_with(4 * 1024 * 1024).await;
+    let body: String = (0..40_000).map(|i| format!("u{i}@example.com\n")).collect();
+    let started = std::time::Instant::now();
+    let url = format!("{}/v1/x", h.proxy);
+    let big = tokio::spawn(async move {
+        let r = reqwest::Client::new().post(url).body(body).send().await;
+        (r.unwrap().status(), started.elapsed())
+    });
+    let mut slowest = std::time::Duration::ZERO;
+    while !big.is_finished() {
+        let t = std::time::Instant::now();
+        let r = reqwest::get(format!("{}/_otv/healthz", h.proxy)).await;
+        assert_eq!(r.unwrap().status(), 200);
+        slowest = slowest.max(t.elapsed());
+    }
+    let (status, took) = big.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(slowest < took / 3, "health check {slowest:?} of {took:?}");
 }

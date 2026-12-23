@@ -26,10 +26,12 @@ $ cargo build --release -p otv-bench           # target/release/otv-scan
 $ python build_sets.py                         # out/{dev,test,blind}/*.jsonl
 $ python evaluate.py blind2 --label after      # OTV + Presidio + korean-pii
 $ python evaluate.py blind2 --systems otv      # OTV만 (Faker만 있으면 됨)
+$ python evaluate.py blind2 --sets forms       # 요청 본문 형태별 유출률(OTV만)
 $ python name_breakdown.py blind2              # 이름 모양별 재현율
 ```
 
 `otv-scan`은 JSON Lines를 읽어 탐지 결과를 문자 단위 위치로 돌려주는 작은 바이너리입니다.
+`--json`을 주면 각 줄을 요청 본문으로 보고, 프록시가 밖으로 내보낼 본문을 돌려줍니다.
 
 ## 과적합을 막는 규칙
 

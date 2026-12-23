@@ -29,6 +29,11 @@ Sets written to out/<phase>/:
                 values are random digits in the formats Presidio's Korean
                 recognizers document; business numbers are the ones published
                 online that python-stdnum lists as test data
+  forms.jsonl   request bodies that carry the same third-party values the way
+                applications send them: a row pasted from a spreadsheet, JSON
+                fields, tool-call arguments (JSON in a string, with ASCII
+                escapes) and Hangul split into jamo (macOS). Gold = the values
+                that must not appear in what leaves the proxy
   nsmc.jsonl    movie reviews with no labels: any numeric finding is a
                 false-positive candidate (reviewed by hand, see RESULTS.md)
 
@@ -39,6 +44,7 @@ import json
 import random
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from faker import Faker
@@ -168,6 +174,51 @@ def build_ids(out, klue, seed, per_sub=500):
     return n
 
 
+FIELDS = {
+    # kind: (Korean column / field, English field)
+    "name": ("고객명", "customerName"),
+    "rrn": ("주민등록번호", "rrn"),
+    "phone": ("연락처", "phone"),
+    "card": ("카드번호", "cardNumber"),
+    "email": ("이메일", "email"),
+    "address": ("주소", "address"),
+    "driver_license": ("운전면허번호", "driverLicenseNumber"),
+    "business_number": ("사업자등록번호", "businessNumber"),
+}
+
+
+def build_forms(out, seed, per_form=500):
+    """One customer record per row. Values: Faker, and `id_values` as in ids.jsonl."""
+    fk = Faker("ko_KR")
+    fk.seed_instance(f"forms-{seed}")
+    ids = {sub: make for _, sub, _, make in id_values(fk, stdnum_brns())}
+    chat = lambda content: {"messages": [{"role": "user", "content": content}]}
+
+    def tool_call(ko, en):
+        call = {"name": "register", "arguments": json.dumps(en)}  # ASCII escapes
+        return {"messages": [{"role": "assistant", "tool_calls": [{"type": "function", "function": call}]}]}
+
+    forms = {
+        "spreadsheet": lambda ko, en: chat("\t".join(ko) + "\n" + "\t".join(ko.values())),
+        "json_korean": lambda ko, en: {"records": [ko]},
+        "json_english": lambda ko, en: {"records": [en]},
+        "tool_call": tool_call,
+        "split_jamo": lambda ko, en: chat(unicodedata.normalize("NFD", "\n".join(f"{k}: {v}" for k, v in ko.items()))),
+    }
+    n = 0
+    with open(out / "forms.jsonl", "w", encoding="utf-8") as f:
+        for form, make in forms.items():
+            for _ in range(per_form):
+                v = {k: faker_value(fk, k)[0] for k in INJECT_KINDS}
+                v["name"] = fk.name()
+                v["driver_license"] = ids["license_dashed"]()
+                v["business_number"] = ids["business_as_published"]()
+                body = make({FIELDS[k][0]: v[k] for k in FIELDS}, {FIELDS[k][1]: v[k] for k in FIELDS})
+                f.write(json.dumps({"id": f"form{n}", "form": form, "body": body, "gold": v}, ensure_ascii=False) + "\n")
+                n += 1
+    return n
+
+
 def build(phase, per_kind=1000):
     klue_file, nsmc_file, seed = PHASES[phase]
     out = HERE / "out" / phase
@@ -199,6 +250,7 @@ def build(phase, per_kind=1000):
                 n += 1
 
     n += build_ids(out, klue, seed)
+    n += build_forms(out, seed)
 
     with open(DATA / nsmc_file, encoding="utf-8") as src, open(out / "nsmc.jsonl", "w", encoding="utf-8") as f:
         next(src)

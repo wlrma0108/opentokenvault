@@ -348,6 +348,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 upstream: upstream.clone(),
                 masker: Arc::new(masker(policy)?),
                 audit: audit.clone(),
+                mask_slots: otv_proxy::mask_slots(),
                 max_body,
                 allow_binary: allow_binary_attachments,
                 require_client_cert: tls.tls_client_ca.is_some(),
