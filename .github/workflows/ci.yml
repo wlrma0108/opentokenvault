@@ -68,7 +68,7 @@ jobs:
           docker network create otv
           docker run -d --name upstream --network otv --entrypoint /usr/local/bin/otv-proxy otv-proxy:ci echo-upstream --listen 0.0.0.0:9999
           docker volume create otv-audit
-          docker run -d --name proxy --network otv -p 8080:8080 -v otv-audit:/data -e OTV_UPSTREAM=http://upstream:9999 otv-proxy:ci
+          docker run -d --name proxy --network otv -p 8080:8080 -v otv-audit:/data -e OTV_UPSTREAM=http://upstream:9999 -e OTV_ALLOW_PLAINTEXT=true otv-proxy:ci
           for i in $(seq 1 30); do curl -fsS localhost:8080/_otv/healthz && break; sleep 1; done
           out=$(curl -fsS localhost:8080/v1/x -H 'content-type: application/json' -d '{"m":"900101-1234567"}')
           echo "$out"

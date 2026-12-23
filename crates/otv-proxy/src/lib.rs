@@ -11,6 +11,9 @@
 //! text), including base64 attachments and `data:` URLs inside the query and
 //! body.
 //!
+//! Callers can be required to present a client certificate ([`tls`]); every
+//! audit record then names the calling application.
+//!
 //! Security posture (fail closed):
 //! * bodies that are not UTF-8 text are rejected (`415`) – they cannot be inspected;
 //! * attachments that do not decode to text (images, PDFs) are rejected (`415`)
@@ -24,12 +27,14 @@
 #![forbid(unsafe_code)]
 
 pub mod metrics;
+pub mod tls;
 
 use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -52,6 +57,8 @@ pub struct AppState {
     pub max_body: usize,
     /// Forward binary attachments (images, PDFs) without inspecting them.
     pub allow_binary: bool,
+    /// Refuse callers that did not present a client certificate (mTLS).
+    pub require_client_cert: bool,
     /// Counters exposed at `/_otv/metrics`.
     pub metrics: Arc<metrics::Metrics>,
 }
@@ -66,14 +73,12 @@ pub fn upstream_client(timeout: std::time::Duration) -> reqwest::Result<reqwest:
         .build()
 }
 
-/// Build the axum router. `/_otv/healthz` is served locally; everything
-/// else is masked and forwarded.
+/// Build the axum router. `/_otv/healthz` and `/_otv/metrics` are served
+/// locally; everything else is masked and forwarded. With
+/// `require_client_cert`, only the health check answers callers without a
+/// certificate.
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route(
-            "/_otv/healthz",
-            get(|| async { Json(json!({"status": "ok"})) }),
-        )
         .route(
             "/_otv/metrics",
             get(|State(st): State<AppState>| async move {
@@ -84,7 +89,49 @@ pub fn router(state: AppState) -> Router {
             }),
         )
         .fallback(forward)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_caller,
+        ))
+        // after the layer: probes cannot present a certificate
+        .route(
+            "/_otv/healthz",
+            get(|| async { Json(json!({"status": "ok"})) }),
+        )
         .with_state(state)
+}
+
+/// The verified caller of a request, if the connection had a certificate.
+fn caller(req: &Request) -> Option<Arc<tls::Caller>> {
+    req.extensions()
+        .get::<ConnectInfo<tls::Peer>>()
+        .and_then(|ConnectInfo(peer)| peer.0.clone())
+}
+
+fn new_request_id() -> String {
+    let mut rid = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rid);
+    hex::encode(rid)
+}
+
+/// Refuse, and record, requests without a client certificate.
+async fn require_caller(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    if !st.require_client_cert || caller(&req).is_some() {
+        return next.run(req).await;
+    }
+    let request_id = new_request_id();
+    let path = mask_path(&st.masker, req.uri().path(), &mut MaskStats::new());
+    let _ = st.audit.append(
+        "egress_blocked",
+        &request_id,
+        json!({"method": req.method().as_str(), "path": path, "reason": "no_client_certificate"}),
+    );
+    st.metrics.blocked("no_client_certificate");
+    error(
+        StatusCode::UNAUTHORIZED,
+        &request_id,
+        "client certificate required",
+    )
 }
 
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -201,9 +248,8 @@ fn error(status: StatusCode, request_id: &str, msg: &str) -> Response {
 }
 
 async fn forward(State(st): State<AppState>, req: Request) -> Response {
-    let mut rid = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut rid);
-    let request_id = hex::encode(rid);
+    let request_id = new_request_id();
+    let caller = caller(&req).map(|c| c.to_json());
 
     let (parts, body) = req.into_parts();
     let inspection = || Inspection::new(st.allow_binary);
@@ -213,7 +259,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         let _ = st.audit.append(
             "egress_blocked",
             &request_id,
-            json!({"method": parts.method.as_str(), "path": path_only, "reason": "uninspectable_attachment"}),
+            json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "uninspectable_attachment"}),
         );
         st.metrics.blocked("uninspectable_attachment");
         error(
@@ -237,7 +283,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         let _ = st.audit.append(
             "egress_blocked",
             &request_id,
-            json!({"method": parts.method.as_str(), "path": path_only, "reason": "uninspectable_header", "header": name}),
+            json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "uninspectable_header", "header": name}),
         );
         st.metrics.blocked("uninspectable_header");
         return error(
@@ -253,7 +299,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             let _ = st.audit.append(
                 "egress_blocked",
                 &request_id,
-                json!({"method": parts.method.as_str(), "path": path_only, "reason": "body_too_large"}),
+                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "body_too_large"}),
             );
             st.metrics.blocked("body_too_large");
             return error(
@@ -272,7 +318,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             let _ = st.audit.append(
                 "egress_blocked",
                 &request_id,
-                json!({"method": parts.method.as_str(), "path": path_only, "reason": "non_text_body"}),
+                json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "non_text_body"}),
             );
             st.metrics.blocked("non_text_body");
             return error(
@@ -310,7 +356,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                     let _ = st.audit.append(
                         "egress_blocked",
                         &request_id,
-                        json!({"method": parts.method.as_str(), "path": path_only, "reason": "unparsable_json"}),
+                        json!({"method": parts.method.as_str(), "path": path_only, "caller": caller, "reason": "unparsable_json"}),
                     );
                     st.metrics.blocked("unparsable_json");
                     return error(
@@ -336,6 +382,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     // Audit first; if it fails, nothing leaves (fail closed).
     let detail = json!({
         "method": parts.method.as_str(),
+        "caller": caller,
         "path": path_only, // already masked; query string omitted entirely
         "body_kind": body_kind,
         "bytes_in": bytes.len(),

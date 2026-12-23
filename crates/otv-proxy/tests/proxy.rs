@@ -52,6 +52,7 @@ async fn harness() -> Harness {
         audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
         max_body: 64 * 1024,
         allow_binary: false,
+        require_client_cert: false,
         metrics: Default::default(),
     };
     let proxy = spawn(router(state)).await;
