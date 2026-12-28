@@ -764,7 +764,7 @@ mod tests {
         let v = json!({
             "name": "신용조회",
             "고객명": "이상 없음",
-            "cardNumber": "3594416405701918",
+            "orderNumber": "3594416405701918",
             "tool_name": "get_weather",
             "function": {"name": "이자율계산", "description": "계좌 안내"},
             "account": {"id": 12, "type": "예금"},

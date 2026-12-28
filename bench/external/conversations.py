@@ -25,7 +25,7 @@ NUMBERS = ["QT_ACCOUNT_NUMBER", "QT_CARD_NUMBER", "QT_PHONE", "QT_MOBILE", "QT_R
            "QT_ALIEN_NUMBER", "QT_DRIVER_NUMBER", "QT_PASSPORT_NUMBER"]
 
 # a little under the blind numbers in RESULTS.md
-FLOORS = {"PS_NAME": 0.38, "KDPII name precision": 0.76, "BC Card name precision": 0.76}
+FLOORS = {"QT_ACCOUNT_NUMBER": 0.97, "QT_CARD_NUMBER": 0.92, "QT_MOBILE": 0.99, "PS_NAME": 0.38, "KDPII name precision": 0.76, "BC Card name precision": 0.76}
 
 
 def kdpii(parity):

@@ -116,7 +116,7 @@ const WEAK_TITLES: &str =
 
 /// Surnames that are hardly ever a word of their own, so that "박 시장" is a
 /// person and "금 시장" is not.
-const PLAIN_SURNAMES: &str = "김|이|박|최|정|강|조|윤|장|임|한|오|서|신|권|황|안|송|홍|유|문|양|손|배|백|허|남|심|노|곽|성|차|우|민|류|나|진|지|엄|채|천|방|공|함|변|염|추|도|석|선|설|마|길|연|표|명|기|반|왕|옥|맹|제|탁|국|어|은|편|용|예|경|봉|사|부";
+const PLAIN_SURNAMES: &str = "김|이|박|최|정|강|조|윤|장|임|한|오|서|신|권|황|안|송|홍|유|문|양|손|배|백|허|남|심|노|곽|성|차|우|민|류|엄|채|천|방|공|함|변|염|추|석|선|길|표|왕|옥|맹|제|탁|국|봉";
 
 /// Surnames that do not modify a title as a prefix does (정교수, 부팀장, 신회장).
 const CLEAR_SURNAMES: &str = "김이박최강윤장임오서권황안송홍문양손배백허심노곽류엄채천";
@@ -398,6 +398,8 @@ pub struct NameDetector {
     plain_surnames: HashSet<&'static str>,
     joined_titles: HashSet<&'static str>,
     weak_title: Regex,
+    /// "님", "씨", or a title with 님: "고객님", "대표님"
+    honored: Regex,
     syl_first: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     syl_second: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     /// label right before the candidate (anchored at the end of the window)
@@ -434,7 +436,9 @@ impl NameDetector {
             known: KNOWN_WORDS.iter().copied().collect(),
             plain_surnames: PLAIN_SURNAMES.split('|').collect(),
             joined_titles: JOINED_TITLES.split('|').collect(),
-            weak_title: Regex::new(&format!("^ (?:{WEAK_TITLES})")).expect("valid regex"),
+            weak_title: Regex::new(&format!("^ (?:{WEAK_TITLES})(?:[^님]|$)"))
+                .expect("valid regex"),
+            honored: Regex::new(&format!("^ ?(?:님|씨|(?:{TITLES})님)")).expect("valid regex"),
             stop_prefix: STOP.iter().copied().collect(),
             stop_exact: STOP_WORDS.iter().chain(CRM_WORDS).copied().collect(),
             left_words: LEFT_WORDS.iter().copied().collect(),
@@ -492,7 +496,11 @@ impl NameDetector {
         let name = &text[start..end];
         // "이경화님": evidence that only a person gets, enough for a string
         // that is also a rare dictionary word
-        let honored = rest.trim_start_matches(' ').starts_with(['님', '씨']);
+        let honored = self.honored.is_match(rest)
+            || labeled
+                && text[..start]
+                    .trim_end_matches([' ', '"', '\''])
+                    .ends_with([':', '：', '=']);
         let person =
             honored || labeled || self.left_word(text, start) || self.age_after.is_match(rest);
         if self.ordinary(name, given, person, honored) {
@@ -523,6 +531,7 @@ impl NameDetector {
             // "지성", "유리": also given names, used as stage names
             return second.is_some()
                 && !self.given.contains(name)
+                && !self.older_given.contains(name)
                 && if person {
                     // "기사님", "부장님" against "여명님", "연진님"
                     NOUNS.contains(name) || job
@@ -532,6 +541,7 @@ impl NameDetector {
         };
         (words.contains(name) && !(person && self.looks_given(given) || honored && !job))
             || (!self.older_given.contains(given)
+                && !(honored && !job)
                 && NOUNS.contains(&name[..third])
                 && name[third..].starts_with(|c| WORD_ENDINGS.contains(c)))
             || (!self.given.contains(given)
@@ -847,6 +857,8 @@ mod tests {
         assert_eq!(names("박원순 시장은"), vec!["박원순"]);
         assert_eq!(names("김정은 고객"), vec!["김정은"]);
         assert_eq!(names("박 시장과 최과장님"), vec!["박", "최"]);
+        assert_eq!(names("박주비 고객님, 안녕하세요"), vec!["박주비"]);
+        assert_eq!(names("성명: 국유은"), vec!["국유은"]);
         assert_eq!(names("연진님, 이경화님"), vec!["연진", "이경화"]);
     }
 }

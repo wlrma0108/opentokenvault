@@ -9,7 +9,7 @@
 //! | `DriverLicense` | 2-2-6-2 layout with a region code; undashed only next to 면허    |
 //! | `BusinessNumber` | 3-2-5 layout with a valid check digit, or a label (사업자)      |
 //! | `CardNumber`  | card-like grouping, issuer prefix + length table, Luhn checksum    |
-//! | `Phone`       | mobile 01x, landline area codes, 070, 050x; landlines need separators |
+//! | `Phone`       | mobile 01x, landline area codes, 070, 050x; undashed landlines must stand alone |
 //! | `Address`     | 시군구 + 도로명/동 + 번호 required                                  |
 //! | `Secret`      | known token prefix, PEM or JWT frame, or a label (`password=`); see `secrets` module |
 //! | `Name`        | context only (label, honorific/title, age); see `names` module     |
@@ -169,6 +169,17 @@ pub struct Detector {
     email: Regex,
     card_context: Regex,
     account_context: Regex,
+    /// is the talk about a card / an account? searched further back
+    card_topic: Regex,
+    card_after: Regex,
+    account_topic: Regex,
+    /// labels of numbers that are neither
+    other_number: Regex,
+    own_number: Regex,
+    bank_before: Regex,
+    bank_after: Regex,
+    /// field names of a time in milliseconds
+    time_label: Regex,
     passport_context: Regex,
     license_context: Regex,
     business_context: Regex,
@@ -183,6 +194,9 @@ pub struct Detector {
 
 /// Characters before a candidate searched for a keyword.
 const CONTEXT_CHARS: usize = 24;
+
+/// Characters before a candidate searched for the topic of a conversation.
+const TOPIC_CHARS: usize = 150;
 
 impl Default for Detector {
     fn default() -> Self {
@@ -219,6 +233,23 @@ impl Detector {
                 r"(?i)계좌|입금|출금|이체|송금|예금|적금|통장|환불|은행|뱅크|국민|신한|우리|하나|농협|기업|산업|수협|새마을|우체국|신협|(?:^|[^a-z0-9@.:_])(?:account|acct|bank)(?-u:\b)",
             )
             .expect("valid regex"),
+            card_topic: Regex::new(r"(?i)카드|결제|할부|비씨|비자|마스터|아멕스|(?-u:\b)(?:card|visa|amex)(?-u:\b)").expect("valid regex"),
+            card_after: Regex::new(r"^[^\[\]]{0,12}(?:카드|결제)").expect("valid regex"),
+            account_topic: Regex::new(r"(?i)계좌|통장|입금|송금|이체|(?:^|[^a-z0-9@.:_])account(?-u:\b)")
+                .expect("valid regex"),
+            other_number: Regex::new(
+                r"번호|전화|연락|문의|센터|팩스|대표|코드|(?i)(?:fax|tel|phone|order|ref|id|no)(?-u:\b)",
+            )
+            .expect("valid regex"),
+            own_number: Regex::new(r"(?:계좌|카드|통장) ?번호").expect("valid regex"),
+            bank_before: Regex::new(r"(?:국민|신한|우리|하나|농협|기업|산업|수협|신협|새마을(?:금고)?|우체국|카카오|카뱅|케이|토스|씨티|시티|SC|제일|부산|대구|광주|전북|경남|제주)(?:은행|뱅크|뱅킹)? ?[:(]? ?$")
+                .expect("valid regex"),
+            bank_after: Regex::new(
+                r"^ ?[(,/]? ?(?:계좌|통장|(?:국민|신한|농협|수협|신협|새마을금고|우체국|카카오|카뱅|케이|토스|씨티|SC제일)(?:은행|뱅크|뱅킹)?|(?:우리|하나|기업|산업|부산|대구|광주|전북|경남|제주|제일|시티)(?:은행|(?:으?로|이요|이야|이에요|입니다)(?:[^가-힣]|$)))",
+            )
+            .expect("valid regex"),
+            time_label: Regex::new(r"(?i)(?:time(?:stamp)?|date|(?-u:\b)ts|_at|expir\w*|epoch|millis)\W{0,4}$")
+                .expect("valid regex"),
             passport_context: Regex::new(r"(?i)여권|passport").expect("valid regex"),
             license_context: Regex::new(r"(?i)면허|driver'?s? ?licen[sc]e|driving ?licen[sc]e|licen[sc]e (?:no|num|number)(?-u:\b)")
                 .expect("valid regex"),
@@ -407,7 +438,7 @@ impl Detector {
                 continue;
             }
             if kind == PiiKind::CardNumber {
-                scan_cards(text, &self.card_context, &chains, &mut accepted);
+                self.scan_cards(text, &chains, &mut accepted);
                 continue;
             }
             if kind == PiiKind::AccountNumber {
@@ -467,7 +498,8 @@ impl Detector {
                 let ok = digit_boundaries(text, start, end)
                     && (kind != PiiKind::Address || address_edges_ok(text, start, end))
                     && (kind != PiiKind::Phone
-                        || phone_shape_ok(m.as_str()) && !chained(text, start, end))
+                        || phone_shape_ok(text, start, end, &accepted)
+                            && !chained(text, start, end))
                     && !accepted.overlaps(start, end);
                 if ok {
                     accepted.push(Finding { kind, start, end });
@@ -626,6 +658,33 @@ impl<'a> Normalized<'a> {
     }
 }
 
+/// Where a topic comes up in a text. Looked up once, when first needed: one
+/// search per number would make a text full of numbers slow.
+struct Topic<'a> {
+    regex: &'a Regex,
+    text: &'a str,
+    at: std::cell::OnceCell<Vec<(usize, usize)>>,
+}
+
+impl<'a> Topic<'a> {
+    fn new(regex: &'a Regex, text: &'a str) -> Self {
+        Self {
+            regex,
+            text,
+            at: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn within(&self, from: usize, to: usize) -> bool {
+        let at = self.at.get_or_init(|| {
+            let found = self.regex.find_iter(self.text);
+            found.map(|m| (m.start(), m.end())).collect()
+        });
+        let i = at.partition_point(|m| m.0 < from);
+        at.get(i).is_some_and(|m| m.1 <= to)
+    }
+}
+
 impl Detector {
     /// `keyword` must appear within [`CONTEXT_CHARS`] characters before the
     /// candidate, with no other number (or masking marker) in between, so the
@@ -644,6 +703,39 @@ impl Detector {
             None => window,
         };
         keyword.is_match(window)
+    }
+
+    /// Is the conversation about `topic`? Looks back [`TOPIC_CHARS`]
+    /// characters, past other numbers, since a number is often the answer to
+    /// a question ("계좌번호 알려 주세요" / "110 123 456789요"). A label of
+    /// another kind right before the number wins (참고번호, 고객센터).
+    fn about(&self, topic: &Topic, text: &str, start: usize) -> bool {
+        let tail = |chars: usize| {
+            let before = &text[..start];
+            let from = before.char_indices().rev().nth(chars - 1);
+            &before[from.map_or(0, |(i, _)| i)..]
+        };
+        // a cell of a table takes its meaning from the header of its column
+        let cell = text[..start].trim_end_matches([' ', '"']);
+        if cell.ends_with(['\t', '|'])
+            || cell
+                .strip_suffix(',')
+                .is_some_and(|b| !b.ends_with(is_hangul))
+        {
+            return false;
+        }
+        let wide = tail(TOPIC_CHARS);
+        // a masking marker lends no context, so masking stays idempotent
+        let wide = wide.rsplit(']').next().unwrap_or(wide);
+        if !topic.within(start - wide.len(), start) {
+            return false;
+        }
+        let near = tail(CONTEXT_CHARS);
+        if near.contains(']') {
+            return false;
+        }
+        let near = near.rsplit('\n').next().unwrap_or(near);
+        !self.other_number.is_match(near) || self.own_number.is_match(near)
     }
 
     /// Passport numbers: a type letter followed by 8 digits (`M12345678`) or,
@@ -719,13 +811,26 @@ impl Detector {
         }
     }
 
-    /// Account numbers: within a chain of dash-separated digit groups, take
+    /// "카뱅 3333 01 …", "110-123-456789 신한이요"
+    fn next_to_bank(&self, text: &str, start: usize, end: usize) -> bool {
+        let mut from = start.saturating_sub(32);
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        self.bank_after.is_match(&text[end..]) || self.bank_before.is_match(&text[from..start])
+    }
+
+    /// Account numbers. Digit groups separated by single spaces must be the
+    /// whole number; within a chain of dash-separated groups, take
     /// the longest run of 1–4 whole groups with 10–14 digits that does not
-    /// overlap an earlier finding and has banking context right before it.
+    /// overlap an earlier finding. Needs banking context right before it, a
+    /// bank name right after it, or a conversation about an account.
     /// Whole groups only, so a digit is never split from its neighbours.
     fn scan_accounts(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
-        // account numbers are dash-separated only: split chains elsewhere
+        let topic = &Topic::new(&self.account_topic, text);
         let bytes = text.as_bytes();
+        self.scan_spaced_accounts(text, topic, chains, accepted);
+        // the rest are dash-separated: split chains elsewhere
         let runs = chains
             .iter()
             .flat_map(|c| c.split_inclusive(|g| !plain_dash(bytes, g.1)));
@@ -749,7 +854,12 @@ impl Detector {
                 }
                 match best {
                     Some((j, start, end))
-                        if Self::has_context(&self.account_context, text, start) =>
+                        if !text[..start].ends_with('+')
+                            && (Self::has_context(&self.account_context, text, start)
+                                || self.next_to_bank(text, start, end)
+                                || (j > i || end - start > 10)
+                                    && !chained(text, start, end)
+                                    && self.about(topic, text, start)) =>
                     {
                         accepted.push(Finding {
                             kind: PiiKind::AccountNumber,
@@ -762,6 +872,201 @@ impl Detector {
                 }
             }
         }
+        // what is left next to a dash-separated number may be one of its own
+        self.scan_spaced_accounts(text, topic, chains, accepted);
+    }
+
+    /// Runs of digit groups separated by single spaces (dashes may mix).
+    fn scan_spaced_accounts(
+        &self,
+        text: &str,
+        topic: &Topic,
+        chains: &[Vec<(usize, usize)>],
+        accepted: &mut Accepted,
+    ) {
+        let bytes = text.as_bytes();
+        let runs: Vec<_> = chains
+            .iter()
+            .flat_map(|c| {
+                c.split_inclusive(|g| bytes.get(g.1) != Some(&b' ') || !digit_at(bytes, g.1 + 1))
+            })
+            // digits that belong to an earlier finding are not part of a run
+            .flat_map(|run| run.split(|g| accepted.overlaps(g.0, g.1)))
+            .filter(|run| !run.is_empty())
+            .collect();
+        for groups in runs {
+            let (start, end) = (groups[0].0, groups[groups.len() - 1].1);
+            let n: usize = groups.iter().map(|g| g.1 - g.0).sum();
+            // amounts and years in a row are no account number
+            let figures = groups.iter().all(|g| text[g.0..g.1].ends_with("00"))
+                || groups.iter().filter(|g| is_year(&text[g.0..g.1])).count() > 1;
+            if (2..=5).contains(&groups.len())
+                && (10..=14).contains(&n)
+                && !figures
+                && !text[..start].ends_with('+')
+                && !chained(text, start, end)
+                && !accepted.overlaps(start, end)
+                && (self.next_to_bank(text, start, end) || self.about(topic, text, start))
+            {
+                accepted.push(Finding {
+                    kind: PiiKind::AccountNumber,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+
+    /// Is this unseparated digit run a piece of something else: the decimals of
+    /// a number, a hash or key, a chat channel ID (`-100…`), a time in
+    /// milliseconds?
+    fn part_of_figure(&self, text: &str, start: usize, end: usize) -> bool {
+        // a fixed window: a long hash holds many digit runs
+        let mut from = start.saturating_sub(64);
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        let mut to = text.len().min(end + 64);
+        while !text.is_char_boundary(to) {
+            to -= 1;
+        }
+        let (before, after) = (&text[from..start], &text[end..to]);
+        if let Some(whole) = before.strip_suffix('.') {
+            let int = &whole[whole.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+            let rest = &whole[..whole.len() - int.len()];
+            // "1.4111…" at the start of a line may be a list number
+            let line = rest.trim_end_matches([' ', '\t']);
+            let list = (line.is_empty() || line.ends_with('\n'))
+                && int.len() <= 2
+                && !int.starts_with('0');
+            let glued = rest.ends_with(|c: char| c.is_ascii_alphabetic());
+            // `]`: a masking marker that replaced the digits
+            if !int.is_empty() && !list && !glued || whole.ends_with(']') {
+                return true;
+            }
+        }
+        if text[start..end].starts_with("100")
+            && before
+                .strip_suffix('-')
+                .is_some_and(|b| !b.ends_with(|c: char| c.is_alphanumeric() || c == '-'))
+        {
+            return true;
+        }
+        let word = |c: char| c.is_ascii_alphanumeric();
+        let left = &before[before.trim_end_matches(word).len()..];
+        let right = &after[..after.len() - after.trim_start_matches(word).len()];
+        let digit = |s: &str| s.contains(|c: char| c.is_ascii_digit());
+        // a marker next to it replaced more of the same string
+        let marker = before[..before.len() - left.len()].ends_with(']')
+            || after[right.len()..].starts_with('[');
+        let glued = left.len() + right.len();
+        if glued >= 12 && (digit(left) || digit(right)) || glued > 0 && marker {
+            return true;
+        }
+        matches!(&text[start..start + 2], "15" | "16" | "17" | "18" | "19")
+            && end - start == 13
+            && self.time_label.is_match(before)
+    }
+
+    /// Card numbers are found by splitting a chain of digit groups
+    /// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
+    /// digits. Working on whole groups avoids two problems of a plain greedy
+    /// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
+    /// reporting a window inside a longer reference number.
+    fn scan_cards(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
+        let topic = Topic::new(&self.card_topic, text);
+        for groups in chains {
+            let mut i = 0;
+            while i < groups.len() {
+                i = match self.first_card_from(&topic, text, groups, i, accepted) {
+                    Some((j, f)) => {
+                        accepted.push(f);
+                        j + 1
+                    }
+                    None => i + 1,
+                };
+            }
+        }
+    }
+
+    /// First valid card made of groups `i..=j` (shortest valid range wins, so a
+    /// following number is never glued on). Returns `(j, finding)`.
+    fn first_card_from(
+        &self,
+        topic: &Topic,
+        text: &str,
+        groups: &[(usize, usize)],
+        i: usize,
+        accepted: &Accepted,
+    ) -> Option<(usize, Finding)> {
+        let finding = |j: usize| Finding {
+            kind: PiiKind::CardNumber,
+            start: groups[i].0,
+            end: groups[j].1,
+        };
+        if let Some(j) = self.valid_card_from(text, groups, i, accepted) {
+            return Some((j, finding(j)));
+        }
+        // the longest range that only looks like one, unless a valid number
+        // begins inside it ("2024 4111 1111 1111 1111")
+        let j = (i..groups.len().min(i + 5))
+            .rev()
+            .find(|&j| self.looks_like_card(topic, text, &groups[i..=j]))?;
+        ((i + 1..=j).all(|k| self.valid_card_from(text, groups, k, accepted).is_none())
+            && !accepted.overlaps(groups[i].0, groups[j].1))
+        .then(|| (j, finding(j)))
+    }
+
+    /// Smallest `j` for which groups `i..=j` are a card number with a correct
+    /// check digit.
+    fn valid_card_from(
+        &self,
+        text: &str,
+        groups: &[(usize, usize)],
+        i: usize,
+        accepted: &Accepted,
+    ) -> Option<usize> {
+        let mut ndigits = 0;
+        for (j, g) in groups.iter().enumerate().skip(i) {
+            ndigits += g.1 - g.0;
+            if ndigits > 19 {
+                return None;
+            }
+            let (start, end) = (groups[i].0, g.1);
+            if ndigits >= 12
+                && card_layout_ok(&groups[i..=j])
+                && one_number(text, &groups[i..=j])
+                && (j > i || !self.part_of_figure(text, start, end))
+                && (card_ok(&text[start..end])
+                    // behind "카드번호" the issuer prefix need not be a known one
+                    || luhn_ok(&digits(&text[start..end]))
+                        && Self::has_context(&self.card_context, text, start))
+                && !accepted.overlaps(start, end)
+            {
+                return Some(j);
+            }
+        }
+        None
+    }
+
+    /// A number typed or misheard wrong still tells most of a card number: in a
+    /// conversation about a card, the printed layout is enough.
+    fn looks_like_card(&self, topic: &Topic, text: &str, groups: &[(usize, usize)]) -> bool {
+        let (start, end) = (groups[0].0, groups[groups.len() - 1].1);
+        let len = |i: usize| groups[i].1 - groups[i].0;
+        let layout = match groups.len() {
+            4 | 5 => (0..4).all(|i| len(i) == 4) && (groups.len() == 4 || len(4) == 3),
+            3 => len(0) == 4 && len(1) == 6 && matches!(len(2), 4 | 5),
+            1 => len(0) == 16 && Self::has_context(&self.card_context, text, start),
+            _ => false,
+        };
+        layout
+            && one_number(text, groups)
+            && !text[start..].starts_with('0')
+            && !chained(text, start, end)
+            && !groups.iter().all(|g| text[g.0..g.1].ends_with("00"))
+            && groups.iter().filter(|g| is_year(&text[g.0..g.1])).count() < 2
+            && (self.about(topic, text, start) || self.card_after.is_match(&text[end..]))
     }
 
     /// RRNs are one 13-digit group or a 6-digit group followed by a
@@ -780,6 +1085,7 @@ impl Detector {
                 match cand {
                     Some((start, end, j))
                         if rrn_plausible(&text[start..end], self.this_year)
+                            && (j > i || !self.part_of_figure(text, start, end))
                             && !accepted.overlaps(start, end) =>
                     {
                         accepted.push(Finding {
@@ -834,66 +1140,22 @@ fn scan_layouts(
     }
 }
 
-/// Card numbers are found by splitting a chain of digit groups
-/// (`1234 5678-9012 …`) and trying contiguous group ranges with 13–19
-/// digits. Working on whole groups avoids two problems of a plain greedy
-/// regex: swallowing an adjacent number (`900101-1234567 4111…`) and
-/// reporting a window inside a longer reference number.
-fn scan_cards(text: &str, label: &Regex, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
-    for groups in chains {
-        let mut i = 0;
-        while i < groups.len() {
-            i = match first_card_from(text, label, groups, i, accepted) {
-                Some((j, f)) => {
-                    accepted.push(f);
-                    j + 1
-                }
-                None => i + 1,
-            };
-        }
-    }
-}
-
-/// First valid card made of groups `i..=j` (shortest valid range wins, so a
-/// following number is never glued on). Returns `(j, finding)`.
-fn first_card_from(
-    text: &str,
-    label: &Regex,
-    groups: &[(usize, usize)],
-    i: usize,
-    accepted: &Accepted,
-) -> Option<(usize, Finding)> {
-    let mut ndigits = 0;
-    for (j, g) in groups.iter().enumerate().skip(i) {
-        ndigits += g.1 - g.0;
-        if ndigits > 19 {
-            return None;
-        }
-        let (start, end) = (groups[i].0, g.1);
-        if ndigits >= 12
-            && card_layout_ok(&groups[i..=j])
-            && one_number(text, &groups[i..=j])
-            && (card_ok(&text[start..end])
-                // behind "카드번호" the issuer prefix need not be a known one
-                || luhn_ok(&digits(&text[start..end])) && Detector::has_context(label, text, start))
-            && !accepted.overlaps(start, end)
-        {
-            return Some((
-                j,
-                Finding {
-                    kind: PiiKind::CardNumber,
-                    start,
-                    end,
-                },
-            ));
-        }
-    }
-    None
-}
-
 /// The separator at `at` is a single `-` between two digits.
 fn plain_dash(bytes: &[u8], at: usize) -> bool {
     bytes.get(at) == Some(&b'-') && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+}
+
+fn is_hangul(c: char) -> bool {
+    ('가'..='힣').contains(&c)
+}
+
+fn digit_at(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at).is_some_and(u8::is_ascii_digit)
+}
+
+/// `2024`: a year, as in a list of years.
+fn is_year(group: &str) -> bool {
+    group.len() == 4 && (group.starts_with("19") || group.starts_with("20"))
 }
 
 /// Are the separators between `groups` those of one number? Plain spaces and
@@ -963,14 +1225,48 @@ fn address_edges_ok(text: &str, start: usize, end: usize) -> bool {
     starts_word && !unit
 }
 
-/// Separator check for phone numbers: undashed landlines (`0212345678`)
-/// look like any other 9-10 digit number, so only mobile numbers may be
-/// written without separators.
-fn phone_shape_ok(s: &str) -> bool {
+/// Separator check for phone numbers. Mobile numbers need no separators.
+/// Undashed landlines (`0212345678`) look much like other numbers, so they
+/// must stand alone, and have an exchange that exists (it begins with 2–9) or
+/// a word like 전화 nearby.
+fn phone_shape_ok(text: &str, start: usize, end: usize, accepted: &Accepted) -> bool {
+    let s = &text[start..end];
     let rest = s.strip_prefix("+82").unwrap_or(s);
     let rest = rest.trim_start_matches([' ', '-', '(']);
     let rest = rest.strip_prefix('0').unwrap_or(rest);
-    rest.starts_with('1') || s.contains(['-', ' ', '.', ')', '/', '\t'])
+    if rest.starts_with('1') || s.contains(['-', ' ', '.', ')', '/', '\t']) {
+        return true;
+    }
+    let glued = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    // "0.029208915"
+    let decimals = text[..start]
+        .strip_suffix('.')
+        .is_some_and(|b| b.ends_with(|c: char| c.is_ascii_digit() || c == ']'));
+    let exchange = match rest.as_bytes() {
+        [b'2', n @ ..] => n.first(),
+        [b'5', b'0', _, n @ ..] | [_, _, n @ ..] => n.first(),
+        _ => None,
+    };
+    let mut from = start.saturating_sub(36);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let after = &text[end..];
+    let after = &after[..after.char_indices().nth(10).map_or(after.len(), |(i, _)| i)];
+    let called = |s: &str| {
+        // a masking marker nearby lends no context
+        !s.contains(['[', ']'])
+            && ["전화", "연락", "번호", "팩스"]
+                .iter()
+                .any(|w| s.contains(w))
+    };
+    exchange
+        .is_some_and(|b| (b'2'..=b'9').contains(b) || called(&text[from..start]) || called(after))
+        && !decimals
+        && (s.starts_with('+')
+            || start > 0 && accepted.overlaps(start - 1, start)
+            || !glued(text[..start].chars().next_back()))
+        && (accepted.starts_at(end) || !glued(text[end..].chars().next()))
 }
 
 /// `1.` or `12.` at the start of a word: a list number, not part of what
@@ -1295,6 +1591,91 @@ mod tests {
     }
 
     #[test]
+    fn account_numbers_as_people_say_them() {
+        for text in [
+            "계좌번호 알려 주세요.\n네 잠시만요.\n110 123 456789 입니다",
+            "카뱅 3333 01 2345678로 보내 줘",
+            "110-123-456789 신한이요",
+            "이건 110 123 456789 농협이에요",
+            "어디로 입금할까요? 음 352 1234 5678 91",
+        ] {
+            assert_eq!(kinds(text), vec![PiiKind::AccountNumber], "{text}");
+        }
+        for text in [
+            "110 123 456789",
+            "신한은행 해외 고객센터 전화번호는 +82-1577-8000입니다",
+            "입금 내역 2021 2022 2023",
+            "송금 100000 200000 300",
+            "계좌 문의는 고객센터, 접수번호 110 123 456789",
+        ] {
+            assert!(
+                !kinds(text).contains(&PiiKind::AccountNumber),
+                "{text}: {:?}",
+                kinds(text)
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_number_with_a_typo_is_found_next_to_the_word_card() {
+        for text in [
+            "카드 번호 불러 드릴게요, 5151-9316-7468-6203",
+            "결제할 카드 알려 주세요.\n9409 4967 5206 5772요",
+            "4553-2139-4443-5599 카드로 결제",
+            "체크카드 6250 9420 2040 2653 541 해외 이용",
+        ] {
+            assert_eq!(kinds(text), vec![PiiKind::CardNumber], "{text}");
+        }
+        for text in [
+            "5151-9316-7468-6203",
+            "카드 매출 2021 2022 2023 2024",
+            "카드 한도 3000 4000 5000 6000",
+            "카드사 접수번호 5151-9316-7468-6203",
+        ] {
+            assert!(kinds(text).is_empty(), "{text}: {:?}", kinds(text));
+        }
+    }
+
+    #[test]
+    fn a_valid_card_wins_over_one_that_only_looks_like_it() {
+        let text = "카드 2024 4111 1111 1111 1111";
+        let f = Detector::new().scan(text);
+        assert_eq!(f.len(), 1);
+        assert_eq!(&text[f[0].start..f[0].end], "4111 1111 1111 1111");
+    }
+
+    #[test]
+    fn landlines_without_separators() {
+        for p in ["0221234567", "025551234", "03198765432", "07079991234"] {
+            assert_eq!(kinds(p), vec![PiiKind::Phone], "{p}");
+        }
+        for p in ["0201234567", "A0221234567", "0.029208915", "0221234567F"] {
+            assert!(kinds(p).is_empty(), "{p}: {:?}", kinds(p));
+        }
+    }
+
+    #[test]
+    fn digits_inside_other_figures_are_not_identifiers() {
+        for text in [
+            "0.4111111111111111",
+            "점수 398.9001011234567",
+            "chat_id = -1002046113496",
+            "42c3b93b26540b0f4080e1909241770486cb9b4bcd",
+            "\"timestamp\": 1701234567890",
+        ] {
+            assert!(kinds(text).is_empty(), "{text}: {:?}", kinds(text));
+        }
+        for text in [
+            "카드4111111111111111",
+            "1.9001011234567",
+            "주민번호-9001011234567",
+            "rrn9001011234567",
+        ] {
+            assert_eq!(kinds(text).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn international_phone_format() {
         for p in [
             "+82-10-1234-5678",
@@ -1581,6 +1962,14 @@ mod tests {
         let text: String = (0..40_000).map(|i| format!("u{i}@example.com\n")).collect();
         let started = std::time::Instant::now();
         assert_eq!(Detector::new().scan(&text).len(), 40_000);
+        for part in [
+            "4111111111111112a",
+            "0.4111111111111111,",
+            "계좌 110 123 45678 9, ",
+            "5151-9316-7468-6203 ",
+        ] {
+            Detector::new().scan(&part.repeat(20_000));
+        }
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
     }
 }
