@@ -30,18 +30,19 @@ mod answer;
 pub mod metrics;
 pub mod pdf;
 pub mod report;
+pub mod server;
 pub mod tls;
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use otv_core::{AuditLog, Inspection, Markers, MaskStats, Masker, Uninspectable};
+use otv_core::{AuditError, AuditLog, Inspection, Markers, MaskStats, Masker, Uninspectable};
 use rand::RngCore;
 use serde_json::{json, Value};
 
@@ -67,8 +68,13 @@ pub struct AppState {
     pub pdf_reader: Option<otv_core::PdfReader>,
     /// Refuse callers that did not present a client certificate (mTLS).
     pub require_client_cert: bool,
-    /// Requests handled at the same time ([`request_slots`]); more get `503`.
+    /// Requests in flight at the same time ([`request_slots`]), most of them
+    /// waiting for the upstream's answer.
     pub request_slots: Arc<tokio::sync::Semaphore>,
+    /// Memory for the bodies of these requests.
+    pub body_memory: BodyMemory,
+    /// How long a request waits for either before it gets `503`.
+    pub queue_timeout: std::time::Duration,
     /// Time a caller has to send its whole body.
     pub body_timeout: std::time::Duration,
     /// Counters exposed at `/_otv/metrics`.
@@ -81,10 +87,51 @@ pub fn mask_slots() -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(cores))
 }
 
-/// Slots for requests in flight. Each holds a body of up to `max_body` bytes
-/// in memory, and connections that never finish would add up without a limit.
+/// Slots for requests in flight.
 pub fn request_slots(n: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(n))
+}
+
+/// Memory for request bodies, handed out by the size a request announces, so
+/// that a few large bodies and hundreds of small ones both fit.
+#[derive(Clone)]
+pub struct BodyMemory {
+    kib: Arc<tokio::sync::Semaphore>,
+    total: u32,
+}
+
+impl BodyMemory {
+    /// Room for `bytes` in total.
+    pub fn new(bytes: usize) -> Self {
+        let max = tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize);
+        let kib = (bytes / 1024).clamp(1, max);
+        Self {
+            kib: Arc::new(tokio::sync::Semaphore::new(kib)),
+            total: kib as u32,
+        }
+    }
+
+    /// Wait for room for one body. A body larger than everything gets it all.
+    async fn reserve(&self, bytes: u64) -> tokio::sync::SemaphorePermit<'_> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        let kib = kib.clamp(1, self.total);
+        self.kib.acquire_many(kib).await.expect("never closed")
+    }
+}
+
+/// Write an audit entry without blocking the async worker. Returns once the
+/// entry is on disk.
+async fn record(
+    audit: &AuditLog,
+    event: &str,
+    request_id: &str,
+    detail: Value,
+) -> Result<(), AuditError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    audit.submit(event, request_id, detail, move |r| {
+        let _ = tx.send(r.map(|_| ()));
+    });
+    rx.await.unwrap_or(Err(AuditError::Failed))
 }
 
 /// HTTP client with the proxy's security defaults: no redirects (a 3xx is
@@ -106,9 +153,20 @@ pub fn upstream_client(
     .build()
 }
 
-/// Build the axum router. `/_otv/healthz` and `/_otv/metrics` are served
-/// locally; everything else is masked and forwarded. With
-/// `require_client_cert`, only the health check answers callers without a
+/// Is the proxy able to forward requests? Not while the audit log cannot be
+/// written: every request would be refused. The process is still healthy, and
+/// a restart would not help, so `/_otv/healthz` does not look at this.
+async fn ready(State(st): State<AppState>) -> Response {
+    if st.audit.is_writable() {
+        return Json(json!({"status": "ready"})).into_response();
+    }
+    let reason = Json(json!({"status": "audit log unavailable"}));
+    (StatusCode::SERVICE_UNAVAILABLE, reason).into_response()
+}
+
+/// Build the axum router. `/_otv/healthz`, `/_otv/readyz` and
+/// `/_otv/metrics` are served locally; everything else is masked and forwarded. With
+/// `require_client_cert`, only the first two answer callers without a
 /// certificate.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -117,7 +175,7 @@ pub fn router(state: AppState) -> Router {
             get(|State(st): State<AppState>| async move {
                 (
                     [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-                    st.metrics.render(),
+                    st.metrics.render(st.audit.is_writable()),
                 )
             }),
         )
@@ -128,6 +186,7 @@ pub fn router(state: AppState) -> Router {
             "/_otv/healthz",
             get(|| async { Json(json!({"status": "ok"})) }),
         )
+        .route("/_otv/readyz", get(ready))
         .with_state(state)
 }
 
@@ -182,11 +241,8 @@ async fn admit(State(st): State<AppState>, req: Request, next: Next) -> Response
         req.uri().path(),
         &mut MaskStats::new(),
     ));
-    let _ = st.audit.append(
-        "egress_blocked",
-        &request_id,
-        json!({"method": method, "path": path, "caller": caller.map(|c| c.to_json()), "reason": reason}),
-    );
+    let detail = json!({"method": method, "path": path, "caller": caller.map(|c| c.to_json()), "reason": reason});
+    let _ = record(&st.audit, "egress_blocked", &request_id, detail).await;
     st.metrics.blocked(reason);
     error(status, &request_id, msg)
 }
@@ -477,14 +533,20 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let path_only = mask_path(&st.masker, parts.uri.path(), &mut url_ins.stats);
     let log_path = loggable_path(&path_only);
     // `header` names the offending header, for the log.
-    let refuse = |reason: &'static str, status: StatusCode, msg: &str, header: Option<&str>| {
+    let refuse = |reason: &'static str,
+                  status: StatusCode,
+                  msg: &'static str,
+                  header: Option<&str>| {
         let mut detail = json!({"method": parts.method.as_str(), "path": log_path, "caller": caller, "reason": reason});
         if let Some(name) = header {
             detail["header"] = name.into();
         }
-        let _ = st.audit.append("egress_blocked", &request_id, detail);
-        st.metrics.blocked(reason);
-        error(status, &request_id, msg)
+        let (st, request_id) = (&st, &request_id);
+        async move {
+            let _ = record(&st.audit, "egress_blocked", request_id, detail).await;
+            st.metrics.blocked(reason);
+            error(status, request_id, msg)
+        }
     };
     let refuse_attachment = || {
         refuse(
@@ -500,21 +562,30 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             StatusCode::BAD_REQUEST,
             "path contains dot segments",
             None,
-        );
+        )
+        .await;
     }
-    // Held until the answer is on its way, so it also bounds memory.
-    let Ok(_slot) = st.request_slots.try_acquire() else {
+    // Both are held until the answer is on its way. The body is not read
+    // before there is room for it.
+    let size = body.size_hint().upper().unwrap_or(u64::MAX);
+    let size = size.min(st.max_body as u64);
+    let slots = async {
+        let slot = st.request_slots.acquire().await.expect("never closed");
+        (slot, st.body_memory.reserve(size).await)
+    };
+    let Ok(_slots) = tokio::time::timeout(st.queue_timeout, slots).await else {
         return refuse(
             "too_many_requests",
             StatusCode::SERVICE_UNAVAILABLE,
             "too many requests in flight",
             None,
-        );
+        )
+        .await;
     };
     let path_q = match parts.uri.query() {
         Some(q) => match mask_pairs(&st.masker, q, &CREDENTIAL_PARAMS, &mut url_ins) {
             Ok(q) => format!("{path_only}?{q}"),
-            Err(Uninspectable) => return refuse_attachment(),
+            Err(Uninspectable) => return refuse_attachment().await,
         },
         None => path_only.clone(),
     };
@@ -529,7 +600,8 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             StatusCode::BAD_REQUEST,
             "header cannot be inspected",
             Some(&name),
-        );
+        )
+        .await;
     }
     let header_stats = header_ins.stats;
 
@@ -542,6 +614,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                 "request body too large",
                 None,
             )
+            .await
         }
         Err(_) => {
             return refuse(
@@ -550,6 +623,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                 "request body took too long",
                 None,
             )
+            .await
         }
     };
 
@@ -570,7 +644,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     drop(slot);
     let (out_body, body_kind, mut ins) = match masked {
         Ok(Ok(m)) => m,
-        Ok(Err(Refusal::Attachment)) => return refuse_attachment(),
+        Ok(Err(Refusal::Attachment)) => return refuse_attachment().await,
         Ok(Err(refusal)) => {
             let (reason, status, msg) = match refusal {
                 Refusal::NotText => (
@@ -584,7 +658,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
                     "JSON body could not be parsed for inspection",
                 ),
             };
-            return refuse(reason, status, msg, None);
+            return refuse(reason, status, msg, None).await;
         }
         // the masker panicked: nothing was inspected, so nothing leaves
         Err(_) => {
@@ -619,7 +693,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "restorable": markers.as_ref().map_or(0, Markers::len),
         "policy": st.masker.policy(),
     });
-    if let Err(e) = st.audit.append("egress", &request_id, detail) {
+    if let Err(e) = record(&st.audit, "egress", &request_id, detail).await {
         tracing::error!(%request_id, error = %e, "audit append failed; refusing to forward");
         st.metrics.blocked("audit_unavailable");
         return error(
@@ -649,7 +723,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         Err(e) if e.is_timeout() => json!({"error": "timeout"}),
         Err(_) => json!({"error": "failed"}),
     };
-    if let Err(e) = st.audit.append("egress_result", &request_id, outcome) {
+    if let Err(e) = record(&st.audit, "egress_result", &request_id, outcome).await {
         tracing::error!(%request_id, error = %e, "audit append failed");
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use otv_core::{audit, AuditSigner, AuditVerifier, MaskMode, MaskStats, Masker, Policy};
-use otv_proxy::{router, upstream_client, AppState};
+use otv_proxy::{router, server, upstream_client, AppState};
 
 #[derive(Parser)]
 #[command(
@@ -145,9 +145,20 @@ enum Cmd {
         /// Accept a plain-HTTP upstream on another host.
         #[arg(long, env = "OTV_ALLOW_PLAINTEXT_UPSTREAM")]
         allow_plaintext_upstream: bool,
-        /// Requests handled at the same time; more are refused with 503.
-        #[arg(long, env = "OTV_MAX_REQUESTS", default_value_t = 128)]
+        /// Requests in flight at the same time, most of them waiting for the
+        /// upstream's answer. More wait for --queue-timeout-secs.
+        #[arg(long, env = "OTV_MAX_REQUESTS", default_value_t = 1024)]
         max_requests: usize,
+        /// Bytes of request bodies held in memory at the same time.
+        #[arg(long, env = "OTV_MAX_BODY_MEMORY", default_value_t = 512 * 1024 * 1024)]
+        max_body_memory: usize,
+        /// Seconds a request waits for its turn before it is refused with 503.
+        #[arg(long, env = "OTV_QUEUE_TIMEOUT_SECS", default_value_t = 5)]
+        queue_timeout_secs: u64,
+        /// Seconds a caller has to send the head of a request. Idle
+        /// connections are closed after the same time.
+        #[arg(long, env = "OTV_HEADER_TIMEOUT_SECS", default_value_t = 20)]
+        header_timeout_secs: u64,
         /// Seconds a caller has to send its request body.
         #[arg(long, env = "OTV_BODY_TIMEOUT_SECS", default_value_t = 30)]
         body_timeout_secs: u64,
@@ -269,6 +280,27 @@ fn check_upstream(raw: &str, allow_plaintext: bool) -> Result<String, Box<dyn st
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+/// Raise the limit on open files as far as allowed. Returns the limit.
+fn raise_open_files() -> usize {
+    #[cfg(unix)]
+    {
+        use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+        let limit = getrlimit(Resource::Nofile);
+        let raised = Rlimit {
+            current: limit.maximum,
+            maximum: limit.maximum,
+        };
+        let now = match setrlimit(Resource::Nofile, raised) {
+            Ok(()) => limit.maximum,
+            Err(_) => limit.current,
+        };
+        // None: unlimited
+        now.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX))
+    }
+    #[cfg(not(unix))]
+    1024
+}
+
 /// Ctrl-C locally, SIGTERM from Docker/Kubernetes: stop accepting, finish
 /// in-flight requests (their audit lines are already written).
 async fn shutdown_signal() {
@@ -347,6 +379,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             upstream_proxy,
             allow_plaintext_upstream,
             max_requests,
+            max_body_memory,
+            queue_timeout_secs,
+            header_timeout_secs,
             body_timeout_secs,
             audit_log,
             audit_key,
@@ -394,23 +429,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 require_client_cert: tls.tls_client_ca.is_some(),
                 request_slots: otv_proxy::request_slots(max_requests),
+                body_memory: otv_proxy::BodyMemory::new(max_body_memory),
+                queue_timeout: Duration::from_secs(queue_timeout_secs),
                 body_timeout: Duration::from_secs(body_timeout_secs),
                 metrics: Default::default(),
+            };
+            let limits = server::Limits {
+                header_timeout: Duration::from_secs(header_timeout_secs),
+                // each request needs a second descriptor for the upstream,
+                // and a few must be left to reopen the audit log
+                max_connections: (raise_open_files().saturating_sub(64) / 2).clamp(16, 1 << 16),
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, tls = tls_config.is_some(), client_certs = state.require_client_cert, %upstream, audit = %audit_log.display(), head = %audit.head(), "otv-proxy listening");
             match tls_config {
                 Some(config) => {
-                    let app =
-                        router(state).into_make_service_with_connect_info::<otv_proxy::tls::Peer>();
-                    axum::serve(otv_proxy::tls::TlsListener::new(listener, config), app)
-                        .with_graceful_shutdown(shutdown_signal())
-                        .await?;
+                    let listener = otv_proxy::tls::TlsListener::new(listener, config);
+                    server::serve(listener, router(state), limits, shutdown_signal()).await;
                 }
                 None => {
-                    axum::serve(listener, router(state))
-                        .with_graceful_shutdown(shutdown_signal())
-                        .await?;
+                    server::serve(listener, router(state), limits, shutdown_signal()).await;
                 }
             }
         }

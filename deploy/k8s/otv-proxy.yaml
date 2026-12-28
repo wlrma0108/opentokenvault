@@ -44,8 +44,9 @@ spec:
             - { name: OTV_TLS_KEY, value: /etc/otv-tls/tls.key }
             - { name: OTV_TLS_CLIENT_CA, value: /etc/otv-tls/ca.crt }
           ports: [{ name: https, containerPort: 8080 }]
-          # the health check is the only path open without a client certificate
-          readinessProbe: { httpGet: { path: /_otv/healthz, port: https, scheme: HTTPS }, periodSeconds: 5 }
+          # probes need no client certificate. While the audit log cannot be
+          # written the pod is not ready (it recovers by itself), but healthy.
+          readinessProbe: { httpGet: { path: /_otv/readyz, port: https, scheme: HTTPS }, periodSeconds: 5 }
           livenessProbe: { httpGet: { path: /_otv/healthz, port: https, scheme: HTTPS }, periodSeconds: 15 }
           resources:
             requests: { cpu: 100m, memory: 64Mi }

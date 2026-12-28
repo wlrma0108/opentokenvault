@@ -16,8 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::connect_info::Connected;
-use axum::serve::{IncomingStream, Listener};
+use axum::serve::Listener;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -140,9 +139,10 @@ fn certificate_name(der: &[u8]) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct Peer(pub Option<Arc<Caller>>);
 
-impl Connected<IncomingStream<'_, TlsListener>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, TlsListener>) -> Self {
-        let certs = stream.io().get_ref().1.peer_certificates();
+impl Peer {
+    /// The caller at the other end of a TLS connection.
+    pub fn of(stream: &TlsStream<TcpStream>) -> Self {
+        let certs = stream.get_ref().1.peer_certificates();
         Peer(
             certs
                 .and_then(|c| c.first())

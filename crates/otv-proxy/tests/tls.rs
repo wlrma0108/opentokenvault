@@ -89,17 +89,24 @@ async fn harness(mutual: bool) -> Harness {
         pdf_reader: None,
         require_client_cert: mutual,
         request_slots: otv_proxy::request_slots(8),
+        body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
+        queue_timeout: std::time::Duration::from_millis(300),
         body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
     };
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
-    let app = router(state).into_make_service_with_connect_info::<tls::Peer>();
-    tokio::spawn(async move {
-        axum::serve(TlsListener::new(tcp, config), app)
-            .await
-            .unwrap()
-    });
+    let limits = otv_proxy::server::Limits {
+        header_timeout: Duration::from_secs(1),
+        max_connections: 64,
+    };
+    let listener = TlsListener::new(tcp, config);
+    tokio::spawn(otv_proxy::server::serve(
+        listener,
+        router(state),
+        limits,
+        std::future::pending(),
+    ));
     Harness {
         url: format!("https://localhost:{}", addr.port()),
         addr,

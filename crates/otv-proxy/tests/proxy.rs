@@ -61,6 +61,8 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
         )),
         require_client_cert: false,
         request_slots: otv_proxy::request_slots(8),
+        body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
+        queue_timeout: std::time::Duration::from_millis(300),
         body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
     };
@@ -671,4 +673,37 @@ async fn slow_and_excess_requests_are_turned_away() {
     let answers = futures_util::future::join_all((0..12).map(|_| raw(&h.proxy, slow))).await;
     let count = |code: &str| answers.iter().filter(|a| a.contains(code)).count();
     assert_eq!((count(" 408 "), count(" 503 ")), (8, 4), "{answers:?}");
+}
+
+#[tokio::test]
+async fn requests_wait_for_a_free_slot() {
+    async fn slow(body: String) -> String {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        body
+    }
+    // 8 slots, 30 callers
+    let h = harness_for(64 * 1024, Policy::default(), Router::new().fallback(slow)).await;
+    let calls = (0..30).map(|_| {
+        reqwest::Client::new()
+            .post(&h.proxy)
+            .body("010-1234-5678")
+            .send()
+    });
+    for r in futures_util::future::join_all(calls).await {
+        assert_eq!(r.unwrap().status(), 200);
+    }
+    assert_eq!(audit::verify(&h.audit_path).unwrap().entries, 60);
+}
+
+#[tokio::test]
+async fn ready_while_the_audit_log_can_be_written() {
+    let h = harness().await;
+    let r = reqwest::get(format!("{}/_otv/readyz", h.proxy))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let m = reqwest::get(format!("{}/_otv/metrics", h.proxy))
+        .await
+        .unwrap();
+    assert!(m.text().await.unwrap().contains("otv_audit_writable 1"));
 }

@@ -51,8 +51,13 @@ impl Metrics {
     }
 
     /// Render in Prometheus exposition format.
-    pub fn render(&self) -> String {
+    pub fn render(&self, audit_writable: bool) -> String {
         let mut out = String::new();
+        out.push_str("# HELP otv_audit_writable 1 if the audit log can be written; while 0 every request is refused.\n# TYPE otv_audit_writable gauge\n");
+        out.push_str(&format!(
+            "otv_audit_writable {}\n",
+            u8::from(audit_writable)
+        ));
         out.push_str("# HELP otv_requests_forwarded_total Requests forwarded upstream after masking.\n# TYPE otv_requests_forwarded_total counter\n");
         out.push_str(&format!(
             "otv_requests_forwarded_total {}\n",

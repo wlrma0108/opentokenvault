@@ -24,6 +24,9 @@ rand.workspace = true
 hex.workspace = true
 percent-encoding.workspace = true
 form_urlencoded = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower-service = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
