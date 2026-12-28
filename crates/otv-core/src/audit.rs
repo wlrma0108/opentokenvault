@@ -347,11 +347,40 @@ fn take_torn_tail(path: &Path, file: &File) -> std::io::Result<Option<Vec<u8>>> 
     }
 }
 
+/// Is `file` still what `path` names, and as long as we left it? If the log is
+/// moved, deleted or cut while it is open, writing goes on without an error,
+/// into a file nobody will find or behind a gap.
+fn still_the_log(path: &Path, file: &File, len: u64) -> std::io::Result<()> {
+    let changed = |what: &str| Err(std::io::Error::other(format!("the audit log was {what}")));
+    let open = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named = std::fs::metadata(path)?;
+        if (named.dev(), named.ino()) != (open.dev(), open.ino()) {
+            return changed("replaced");
+        }
+    }
+    if open.len() != len {
+        return changed("changed by someone else");
+    }
+    Ok(())
+}
+
+/// Make a file created in the directory of `path` survive a power loss. Not
+/// every file system can do that; then there is nothing more to do.
+fn sync_directory(path: &Path) {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let _ = File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all());
+}
+
 fn save_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut copy =
         private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
     copy.write_all(bytes)?;
-    copy.sync_all()
+    copy.sync_all()?;
+    sync_directory(path);
+    Ok(())
 }
 
 /// Files that hold audit metadata are for their owner only.
@@ -552,6 +581,7 @@ struct Writer {
 impl Writer {
     fn open(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
         let file = private(OpenOptions::new().create(true).append(true)).open(&path)?;
+        sync_directory(&path);
         // One writer per file: two processes appending would fork the chain.
         file.try_lock().map_err(|_| AuditError::Locked)?;
         // Only after taking the lock, so nobody appends in between.
@@ -658,6 +688,7 @@ impl Writer {
             entries.push(e);
         }
         let file = self.file.as_mut().expect("checked by the caller");
+        still_the_log(&self.path, file, self.len)?;
         file.write_all(&lines)?;
         file.sync_data()?;
         self.len += lines.len() as u64;
@@ -1133,5 +1164,24 @@ mod tests {
             "{line}"
         );
         verify(&path).unwrap();
+    }
+
+    #[test]
+    fn a_log_that_was_cut_while_open_is_not_continued() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let mut w = Writer::open(p.clone(), None).unwrap();
+        write_one(&mut w, "a").unwrap();
+        // what logrotate's copytruncate does
+        OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(matches!(write_one(&mut w, "b"), Err(AuditError::Io(_))));
+        w.try_recover();
+        assert!(!w.shared.writable.load(Ordering::Relaxed));
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
     }
 }

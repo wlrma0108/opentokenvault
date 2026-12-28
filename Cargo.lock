@@ -1694,7 +1694,6 @@ dependencies = [
  "hex",
  "percent-encoding",
  "proptest",
- "rand 0.8.8",
  "regex",
  "serde",
  "serde_json",
@@ -1715,8 +1714,10 @@ dependencies = [
  "form_urlencoded",
  "futures-util",
  "hex",
+ "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "otv-core",
  "pdf_oxide",
  "percent-encoding",
@@ -1725,6 +1726,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "rustls",
+ "seccompiler",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2368,6 +2370,15 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "seccompiler"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4ae55de56877481d112a559bbc12667635fdaf5e005712fd4e2b2fa50ffc884"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "semver"

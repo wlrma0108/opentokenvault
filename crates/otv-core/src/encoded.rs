@@ -20,6 +20,7 @@
 //! Not covered: hex or other encodings, and text inside images.
 
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -37,6 +38,9 @@ const BLOB_LEN: usize = 512;
 /// Provider-issued opaque values are longer than any identifier; shorter
 /// values in those fields go through normal masking.
 const OPAQUE_MIN_LEN: usize = 64;
+/// Time to read the PDFs of one request; the ones after that are refused. Small
+/// files can take long to read, and a body has room for hundreds.
+const PDF_TIME: Duration = Duration::from_secs(20);
 
 const LENIENT: GeneralPurpose = GeneralPurpose::new(
     &alphabet::STANDARD,
@@ -87,6 +91,7 @@ pub struct Inspection {
     pub pdf_reader: Option<PdfReader>,
     /// PDF attachments replaced by their text.
     pub pdfs: usize,
+    pdf_time: Duration,
     depth: usize,
 }
 
@@ -176,9 +181,15 @@ fn pdf_as_text(name: Option<&Value>, text: &str) -> String {
 
 /// Replace a PDF attachment by its text, in the form the same API takes text.
 /// Leaves `map` alone if it is none, or if no text can be read from it.
-fn pdf_to_text(map: &mut Map<String, Value>, read: &PdfReader) -> bool {
+fn pdf_to_text(map: &mut Map<String, Value>, read: &PdfReader, spent: &mut Duration) -> bool {
     let ty = map.get("type").and_then(Value::as_str);
-    let text_of = |v| pdf_bytes(v).and_then(|b| (read.0)(&b));
+    let mut text_of = |v| {
+        let bytes = pdf_bytes(v).filter(|_| *spent < PDF_TIME)?;
+        let started = Instant::now();
+        let text = (read.0)(&bytes);
+        *spent += started.elapsed();
+        text
+    };
     match ty {
         // Anthropic: the `source` of a document block
         Some("base64") => {
@@ -406,8 +417,8 @@ impl Masker {
                 }
             }
             Value::Object(map) => {
-                if ins.pdf_reader.as_ref().is_some_and(|r| pdf_to_text(map, r)) {
-                    ins.pdfs += 1;
+                if let Some(reader) = &ins.pdf_reader {
+                    ins.pdfs += usize::from(pdf_to_text(map, reader, &mut ins.pdf_time));
                 }
                 let slots: Vec<Slot> = map.keys().map(|k| slot(map, k)).collect();
                 let old = std::mem::take(map);
