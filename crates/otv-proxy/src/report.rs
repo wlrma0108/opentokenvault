@@ -39,6 +39,7 @@ struct Sums {
     answered: u64,
     refused_by_upstream: u64,
     unreachable: u64,
+    cancelled: u64,
     blocked: BTreeMap<String, u64>,
 }
 
@@ -122,6 +123,7 @@ fn add(sums: &mut Sums, e: &AuditEntry) {
         "egress_result" => match e.detail["status"].as_u64() {
             Some(200..=399) => sums.answered += 1,
             Some(_) => sums.refused_by_upstream += 1,
+            None if e.detail["error"] == "cancelled" => sums.cancelled += 1,
             None => sums.unreachable += 1,
         },
         "egress_blocked" => {
@@ -179,6 +181,17 @@ fn write(
     let _ = writeln!(s, "| └ 상대가 받아 답함 | {} |", all.answered);
     let _ = writeln!(s, "| └ 상대가 오류로 답함 | {} |", all.refused_by_upstream);
     let _ = writeln!(s, "| └ 연결 실패·시간 초과 | {} |", all.unreachable);
+    let _ = writeln!(
+        s,
+        "| └ 답이 오기 전에 호출한 쪽이 끊음 | {} |",
+        all.cancelled
+    );
+    let known = all.answered + all.refused_by_upstream + all.unreachable + all.cancelled;
+    let _ = writeln!(
+        s,
+        "| └ 결과 기록 없음 | {} |",
+        all.sent.saturating_sub(known)
+    );
     let _ = writeln!(s, "| 보내기 전에 지운 정보 | {} |", all.masked_total());
     let _ = writeln!(s, "| 막은 요청 | {} |", all.blocked_total());
     let _ = writeln!(s, "| 검사하지 못하고 보낸 값 | {} |", all.uninspected);
@@ -295,6 +308,8 @@ fn reason_ko(reason: &str) -> String {
         "no_client_certificate" => "클라이언트 인증서 없음",
         "unsafe_path" => "상위 경로로 벗어나는 주소",
         "too_many_requests" => "동시 요청 상한 초과",
+        "body_incomplete" => "끝까지 오지 않은 본문",
+        "internal_error" => "검사 중 내부 오류",
         "body_timeout" => "본문 수신 시간 초과",
         "unsupported_method" => "허용하지 않는 메서드",
         other => return cell(other),

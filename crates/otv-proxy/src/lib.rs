@@ -19,8 +19,8 @@
 //! * attachments that do not decode to text (images, scanned PDFs) are rejected (`415`)
 //!   unless `allow_binary` is set; PDFs with text leave as masked text ([`pdf`]);
 //! * header values that are not visible ASCII are rejected (`400`);
-//! * upstream redirects are never followed, so data cannot be bounced to
-//!   another host;
+//! * upstream redirects are never followed, and the caller only gets to see
+//!   those that lead back through the proxy;
 //! * bodies above the configured limit are rejected (`413`);
 //! * if the audit record cannot be written, nothing is forwarded (`503`).
 
@@ -71,8 +71,12 @@ pub struct AppState {
     /// Requests in flight at the same time ([`request_slots`]), most of them
     /// waiting for the upstream's answer.
     pub request_slots: Arc<tokio::sync::Semaphore>,
+    /// How many of them there are.
+    pub max_requests: usize,
     /// Memory for the bodies of these requests.
     pub body_memory: BodyMemory,
+    /// Memory for the documents being masked ([`MASK_MEMORY`]).
+    pub mask_memory: BodyMemory,
     /// How long a request waits for either before it gets `503`.
     pub queue_timeout: std::time::Duration,
     /// Time a caller has to send its whole body.
@@ -90,6 +94,19 @@ pub fn mask_slots() -> Arc<tokio::sync::Semaphore> {
 /// Slots for requests in flight.
 pub fn request_slots(n: usize) -> Arc<tokio::sync::Semaphore> {
     Arc::new(tokio::sync::Semaphore::new(n))
+}
+
+/// Memory for JSON documents while they are masked, in bytes. A parsed document
+/// is up to fifty times the size of its text (`[0,0,0,…]`).
+pub const MASK_MEMORY: usize = 256 * 1024 * 1024;
+
+/// Upper estimate of the memory it takes to parse and mask `body`.
+fn mask_cost(body: &[u8]) -> u64 {
+    let values = body
+        .iter()
+        .filter(|b| matches!(b, b',' | b':' | b'[' | b'{'))
+        .count();
+    (body.len() * 4 + values * 160) as u64
 }
 
 /// Memory for request bodies, handed out by the size a request announces, so
@@ -112,10 +129,11 @@ impl BodyMemory {
     }
 
     /// Wait for room for one body. A body larger than everything gets it all.
-    async fn reserve(&self, bytes: u64) -> tokio::sync::SemaphorePermit<'_> {
+    async fn reserve(&self, bytes: u64) -> tokio::sync::OwnedSemaphorePermit {
         let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
         let kib = kib.clamp(1, self.total);
-        self.kib.acquire_many(kib).await.expect("never closed")
+        let room = self.kib.clone().acquire_many_owned(kib);
+        room.await.expect("never closed")
     }
 }
 
@@ -134,6 +152,47 @@ async fn record(
     rx.await.unwrap_or(Err(AuditError::Failed))
 }
 
+/// The outcome of a request whose `egress` entry is written. If the caller
+/// hangs up, hyper drops the handler halfway: the outcome is then recorded on
+/// drop, so that no request is left without one.
+struct Outcome {
+    audit: Arc<AuditLog>,
+    request_id: String,
+    /// The request was handed to the HTTP client.
+    sent: bool,
+    recorded: bool,
+}
+
+impl Outcome {
+    async fn record(mut self, detail: Value) -> Result<(), AuditError> {
+        self.recorded = true;
+        record(&self.audit, "egress_result", &self.request_id, detail).await
+    }
+}
+
+impl Drop for Outcome {
+    fn drop(&mut self) {
+        if !self.recorded {
+            let detail = json!({"error": "cancelled", "sent": self.sent});
+            self.audit
+                .submit("egress_result", &self.request_id, detail, |_| ());
+        }
+    }
+}
+
+/// An upstream error for the log: without the URL, which can hold the
+/// caller's API key, and with the reason behind it.
+fn describe(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut text = e.to_string();
+    let mut source = std::error::Error::source(&e);
+    while let Some(s) = source {
+        text = format!("{text}: {s}");
+        source = s.source();
+    }
+    text
+}
+
 /// HTTP client with the proxy's security defaults: no redirects (a 3xx is
 /// returned to the caller as is), bounded connect and total time. The
 /// `http_proxy` family of environment variables is ignored: where requests go
@@ -149,6 +208,9 @@ pub fn upstream_client(
     }
     .redirect(reqwest::redirect::Policy::none())
     .connect_timeout(std::time::Duration::from_secs(10))
+    // Load balancers commonly drop idle connections after 60 s. A request sent
+    // on one of those just then fails.
+    .pool_idle_timeout(std::time::Duration::from_secs(50))
     .timeout(timeout)
     .build()
 }
@@ -175,7 +237,10 @@ pub fn router(state: AppState) -> Router {
             get(|State(st): State<AppState>| async move {
                 (
                     [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-                    st.metrics.render(st.audit.is_writable()),
+                    st.metrics.render(
+                        st.audit.is_writable(),
+                        st.max_requests - st.request_slots.available_permits(),
+                    ),
                 )
             }),
         )
@@ -247,8 +312,15 @@ async fn admit(State(st): State<AppState>, req: Request, next: Next) -> Response
     error(status, &request_id, msg)
 }
 
-const HOP_BY_HOP: [HeaderName; 6] = [
+/// Headers for this hop only (RFC 9110, 7.6.1). `Proxy-Authorization` is meant
+/// for us or a proxy before us: the upstream must not see that password.
+/// `Expect` was answered when we read the body.
+const HOP_BY_HOP: [HeaderName; 10] = [
     header::CONNECTION,
+    header::EXPECT,
+    header::PROXY_AUTHENTICATE,
+    header::PROXY_AUTHORIZATION,
+    header::TRAILER,
     header::HOST,
     header::CONTENT_LENGTH,
     header::TRANSFER_ENCODING,
@@ -257,11 +329,50 @@ const HOP_BY_HOP: [HeaderName; 6] = [
 ];
 
 fn strip_hop_by_hop(h: &mut HeaderMap) {
+    // `Connection` names further ones
+    let named: Vec<HeaderName> = h
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .collect();
+    for name in named {
+        h.remove(name);
+    }
     for name in HOP_BY_HOP {
         h.remove(name);
     }
     h.remove("proxy-connection");
     h.remove("keep-alive");
+}
+
+/// Keep the caller coming through the proxy: a client that follows a redirect
+/// to the upstream's own address would send its unmasked body there. Places
+/// below `upstream` become paths on the proxy, others are taken out.
+fn rewrite_location(h: &mut HeaderMap, upstream: &str, requested: &str) {
+    for name in [header::LOCATION, header::CONTENT_LOCATION] {
+        let Some(value) = h.remove(&name) else {
+            continue;
+        };
+        let target = value.to_str().ok().and_then(|v| {
+            let to = url::Url::parse(requested).ok()?.join(v).ok()?;
+            let base = url::Url::parse(upstream).ok()?;
+            let below = to
+                .as_str()
+                .strip_prefix(base.as_str().trim_end_matches('/'))?;
+            match below.as_bytes().first() {
+                None => Some("/".to_owned()),
+                // "//host" would name another host
+                Some(b'/') if !below.starts_with("//") => Some(below.to_owned()),
+                Some(b'?' | b'#') => Some(format!("/{below}")),
+                _ => None,
+            }
+        });
+        if let Some(v) = target.and_then(|t| t.parse().ok()) {
+            h.insert(name, v);
+        }
+    }
 }
 
 /// Headers added on the way that describe the internal network.
@@ -285,9 +396,8 @@ fn strip_internal(h: &mut HeaderMap) {
 /// Headers that carry credentials for the upstream. They are forwarded
 /// untouched: masking them would break authentication and they are the
 /// caller's own secrets, not customer data.
-const CREDENTIAL_HEADERS: [&str; 7] = [
+const CREDENTIAL_HEADERS: [&str; 6] = [
     "authorization",
-    "proxy-authorization",
     "cookie",
     "x-api-key",
     "api-key",
@@ -567,13 +677,23 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     }
     // Both are held until the answer is on its way. The body is not read
     // before there is room for it.
+    if body.size_hint().lower() > st.max_body as u64 {
+        return refuse(
+            "body_too_large",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
+            None,
+        )
+        .await;
+    }
     let size = body.size_hint().upper().unwrap_or(u64::MAX);
     let size = size.min(st.max_body as u64);
     let slots = async {
-        let slot = st.request_slots.acquire().await.expect("never closed");
-        (slot, st.body_memory.reserve(size).await)
+        let slot = st.request_slots.clone().acquire_owned();
+        let slot = slot.await.expect("never closed");
+        Arc::new((slot, st.body_memory.reserve(size).await))
     };
-    let Ok(_slots) = tokio::time::timeout(st.queue_timeout, slots).await else {
+    let Ok(slots) = tokio::time::timeout(st.queue_timeout, slots).await else {
         return refuse(
             "too_many_requests",
             StatusCode::SERVICE_UNAVAILABLE,
@@ -607,14 +727,23 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
 
     let bytes = match tokio::time::timeout(st.body_timeout, to_bytes(body, st.max_body)).await {
         Ok(Ok(b)) => b,
-        Ok(Err(_)) => {
-            return refuse(
-                "body_too_large",
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "request body too large",
-                None,
-            )
-            .await
+        Ok(Err(e)) => {
+            let too_large = std::error::Error::source(&e)
+                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>());
+            let (reason, status, msg) = match too_large {
+                true => (
+                    "body_too_large",
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                ),
+                // the caller hung up, or the framing is wrong
+                false => (
+                    "body_incomplete",
+                    StatusCode::BAD_REQUEST,
+                    "request body could not be read",
+                ),
+            };
+            return refuse(reason, status, msg, None).await;
         }
         Err(_) => {
             return refuse(
@@ -639,9 +768,15 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let bytes_in = bytes.len();
     let ins = inspection();
     let masker = st.masker.clone();
-    let slot = st.mask_slots.acquire().await.expect("never closed");
-    let masked = tokio::task::spawn_blocking(move || mask_body(&masker, &ctype, &bytes, ins)).await;
-    drop(slot);
+    let memory = st.mask_memory.reserve(mask_cost(&bytes)).await;
+    let slot = st.mask_slots.clone().acquire_owned().await;
+    // The work goes on if the caller hangs up, so it keeps what it occupies.
+    let held = (slots.clone(), memory, slot);
+    let masked = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        mask_body(&masker, &ctype, &bytes, ins)
+    })
+    .await;
     let (out_body, body_kind, mut ins) = match masked {
         Ok(Ok(m)) => m,
         Ok(Err(Refusal::Attachment)) => return refuse_attachment().await,
@@ -662,12 +797,13 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         }
         // the masker panicked: nothing was inspected, so nothing leaves
         Err(_) => {
-            st.metrics.blocked("internal_error");
-            return error(
+            return refuse(
+                "internal_error",
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &request_id,
                 "inspection failed",
-            );
+                None,
+            )
+            .await;
         }
     };
 
@@ -693,7 +829,14 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
         "restorable": markers.as_ref().map_or(0, Markers::len),
         "policy": st.masker.policy(),
     });
+    let mut outcome = Outcome {
+        audit: st.audit.clone(),
+        request_id: request_id.clone(),
+        sent: false,
+        recorded: false,
+    };
     if let Err(e) = record(&st.audit, "egress", &request_id, detail).await {
+        outcome.recorded = true; // there is no request to give an outcome for
         tracing::error!(%request_id, error = %e, "audit append failed; refusing to forward");
         st.metrics.blocked("audit_unavailable");
         return error(
@@ -706,10 +849,11 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     tracing::info!(%request_id, method = %parts.method, path = %log_path, masked = total, "egress");
 
     let url = format!("{}{}", st.upstream, path_q);
+    outcome.sent = true;
     let started = std::time::Instant::now();
     let upstream = st
         .client
-        .request(parts.method.clone(), url)
+        .request(parts.method.clone(), &url)
         .headers(headers)
         .body(out_body)
         .send()
@@ -717,20 +861,20 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
 
     // What became of the request. The answer is already here, so a failure to
     // record it does not hold it back; the next request will be refused.
-    let outcome = match &upstream {
+    let result = match &upstream {
         Ok(r) => json!({"status": r.status().as_u16()}),
         Err(e) if e.is_connect() => json!({"error": "not_connected"}),
         Err(e) if e.is_timeout() => json!({"error": "timeout"}),
         Err(_) => json!({"error": "failed"}),
     };
-    if let Err(e) = record(&st.audit, "egress_result", &request_id, outcome).await {
+    if let Err(e) = outcome.record(result).await {
         tracing::error!(%request_id, error = %e, "audit append failed");
     }
 
     let resp = match upstream {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(%request_id, error = %e, "upstream error");
+            tracing::warn!(%request_id, error = describe(e), "upstream error");
             st.metrics.upstream_error();
             return error(
                 StatusCode::BAD_GATEWAY,
@@ -747,12 +891,13 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let status = resp.status();
     let mut rh = resp.headers().clone();
     strip_hop_by_hop(&mut rh);
+    rewrite_location(&mut rh, &st.upstream, &url);
     let body = match markers {
         None => Body::from_stream(resp.bytes_stream()),
         Some(markers) => match answer::restored(resp, &mut rh, markers).await {
             Ok(body) => body,
             Err(e) => {
-                tracing::warn!(%request_id, error = %e, "upstream error");
+                tracing::warn!(%request_id, error = describe(e), "upstream error");
                 st.metrics.upstream_error();
                 return error(
                     StatusCode::BAD_GATEWAY,

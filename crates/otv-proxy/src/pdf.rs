@@ -7,15 +7,18 @@
 //!
 //! PDF parsers are large and get hostile input. Reading happens in a child
 //! process ([`read_stdin`], the hidden `read-pdf` command) with an empty
-//! environment and hard limits on memory and CPU time; if it crashes or runs
-//! over, the attachment is refused.
+//! environment and hard limits on memory and CPU time. On Linux it also gives
+//! up, before it sees the first byte, every system call but the few needed to
+//! compute: a parser taken over by a crafted file can open no file or socket,
+//! start no process and signal none. If it crashes or runs over, the
+//! attachment is refused.
 //!
 //! The parser gives characters and positions; `layout` turns them into lines.
 //! That step matters for masking: a table row whose cells run together
 //! (`900101-1234567110-234-…`) hides the identifiers from any detector.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use otv_core::PdfReader;
@@ -43,7 +46,7 @@ pub fn reader(exe: PathBuf) -> PdfReader {
     })
 }
 
-fn run(exe: &PathBuf, pdf: &[u8]) -> Result<String, String> {
+fn run(exe: &Path, pdf: &[u8]) -> Result<String, String> {
     let mut child = Command::new(exe)
         .arg("read-pdf")
         .env_clear()
@@ -74,6 +77,7 @@ fn run(exe: &PathBuf, pdf: &[u8]) -> Result<String, String> {
 /// The child's side: PDF on stdin, text on stdout.
 pub fn read_stdin() -> Result<(), String> {
     limit_resources()?;
+    give_up_system_calls()?;
     let mut pdf = Vec::new();
     std::io::stdin()
         .read_to_end(&mut pdf)
@@ -106,6 +110,52 @@ fn limit_resources() -> Result<(), String> {
 #[cfg(not(unix))]
 fn limit_resources() -> Result<(), String> {
     Err("PDF attachments are read on Unix only".into())
+}
+
+/// Only memory, the open descriptors and the clock from here on. Anything else
+/// fails with `EPERM`.
+#[cfg(target_os = "linux")]
+#[doc(hidden)] // for tests/sandbox.rs, which needs a process of its own
+pub fn give_up_system_calls() -> Result<(), String> {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+    let allowed = [
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_close,
+        libc::SYS_brk,
+        libc::SYS_mmap,
+        libc::SYS_mremap,
+        libc::SYS_munmap,
+        libc::SYS_mprotect,
+        libc::SYS_madvise,
+        libc::SYS_futex,
+        libc::SYS_getrandom,
+        libc::SYS_clock_gettime,
+        libc::SYS_sched_yield,
+        libc::SYS_sigaltstack,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ];
+    let arch = std::env::consts::ARCH
+        .try_into()
+        .map_err(|_| "no system call filter for this processor")?;
+    let filter: BpfProgram = SeccompFilter::new(
+        allowed.into_iter().map(|call| (call, vec![])).collect(),
+        SeccompAction::Errno(libc::EPERM as u32),
+        SeccompAction::Allow,
+        arch,
+    )
+    .and_then(TryInto::try_into)
+    .map_err(|e| e.to_string())?;
+    seccompiler::apply_filter_all_threads(&filter).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn give_up_system_calls() -> Result<(), String> {
+    Ok(())
 }
 
 /// The text of `pdf`, page by page, then the values of its form fields.

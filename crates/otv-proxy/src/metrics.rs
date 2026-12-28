@@ -51,8 +51,10 @@ impl Metrics {
     }
 
     /// Render in Prometheus exposition format.
-    pub fn render(&self, audit_writable: bool) -> String {
+    pub fn render(&self, audit_writable: bool, in_flight: usize) -> String {
         let mut out = String::new();
+        out.push_str("# HELP otv_requests_in_flight Requests between their arrival and the start of the answer.\n# TYPE otv_requests_in_flight gauge\n");
+        out.push_str(&format!("otv_requests_in_flight {in_flight}\n"));
         out.push_str("# HELP otv_audit_writable 1 if the audit log can be written; while 0 every request is refused.\n# TYPE otv_audit_writable gauge\n");
         out.push_str(&format!(
             "otv_audit_writable {}\n",

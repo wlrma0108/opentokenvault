@@ -89,7 +89,9 @@ async fn harness(mutual: bool) -> Harness {
         pdf_reader: None,
         require_client_cert: mutual,
         request_slots: otv_proxy::request_slots(8),
+        max_requests: 8,
         body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
+        mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
         queue_timeout: std::time::Duration::from_millis(300),
         body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
@@ -100,11 +102,20 @@ async fn harness(mutual: bool) -> Harness {
         header_timeout: Duration::from_secs(1),
         max_connections: 64,
     };
-    let listener = TlsListener::new(tcp, config);
+    let front = otv_proxy::server::Front::new(tcp, 64, Duration::from_secs(5));
+    let (reloaded, config) = tokio::sync::watch::channel(config);
+    let files = tls::TlsFiles {
+        cert,
+        key,
+        client_ca: mutual.then_some(client_ca),
+    };
+    tokio::spawn(files.watch(Duration::from_millis(50), reloaded));
+    let listener = TlsListener::new(front, config);
     tokio::spawn(otv_proxy::server::serve(
         listener,
         router(state),
         limits,
+        std::future::pending(),
         std::future::pending(),
     ));
     Harness {
@@ -239,4 +250,24 @@ fn server_config_rejects_files_without_the_expected_pem() {
     assert!(tls::server_config(&empty, &key, None).is_err());
     assert!(tls::server_config(&cert, &empty, None).is_err());
     assert!(tls::server_config(&cert, &key, Some(empty.as_path())).is_err());
+}
+
+#[tokio::test]
+async fn a_renewed_certificate_is_used_without_a_restart() {
+    let h = harness(false).await;
+    let get = |ca: &str| client(ca, None).post(&h.url).body("hi").send();
+    let new_ca = Ca::new();
+    assert!(get(&h.ca.pem).await.is_ok());
+    assert!(get(&new_ca.pem).await.is_err());
+
+    let (cert, key) = new_ca.sign("otv-proxy", &["localhost"]);
+    let dir = h.audit_path.parent().unwrap();
+    // halfway: certificate and key do not match, so the old ones stay
+    write(dir, "server.pem", &cert);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(get(&h.ca.pem).await.is_ok());
+    write(dir, "server.key", &key);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(get(&new_ca.pem).await.is_ok());
+    assert!(get(&h.ca.pem).await.is_err());
 }

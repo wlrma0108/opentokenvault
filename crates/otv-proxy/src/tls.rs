@@ -12,7 +12,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,11 +23,12 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+
+use crate::server::{Conn, Front};
 
 /// A client that has not finished the handshake by then is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,6 +56,57 @@ fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
         return Err(err(&"no certificate in file"));
     }
     Ok(certs)
+}
+
+/// Where the TLS files are.
+#[derive(Debug, Clone)]
+pub struct TlsFiles {
+    /// Certificate chain (PEM).
+    pub cert: PathBuf,
+    /// Its private key (PEM).
+    pub key: PathBuf,
+    /// For mutual TLS: the CA (PEM) that signs client certificates.
+    pub client_ca: Option<PathBuf>,
+}
+
+impl TlsFiles {
+    /// Read the files.
+    pub fn load(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        server_config(&self.cert, &self.key, self.client_ca.as_deref())
+    }
+
+    /// Changes when the content of a file does; `None` if one is not there.
+    fn fingerprint(&self) -> Option<[u8; 32]> {
+        let mut all = Sha256::new();
+        for path in [Some(&self.cert), Some(&self.key), self.client_ca.as_ref()] {
+            let Some(path) = path else { continue };
+            all.update(Sha256::digest(std::fs::read(path).ok()?));
+        }
+        Some(all.finalize().into())
+    }
+
+    /// Look at the files every `every` and use them for new connections once
+    /// they have changed, so that a renewed certificate needs no restart.
+    /// Files that do not fit together yet (the key is new, the certificate is
+    /// not) are tried again; until then the old ones stay in use.
+    pub async fn watch(self, every: Duration, use_now: watch::Sender<Arc<ServerConfig>>) {
+        let mut current = self.fingerprint();
+        loop {
+            tokio::time::sleep(every).await;
+            let found = self.fingerprint();
+            if found.is_none() || found == current {
+                continue;
+            }
+            match self.load() {
+                Ok(config) => {
+                    current = found;
+                    use_now.send_replace(config);
+                    tracing::info!(cert = %self.cert.display(), "TLS files reloaded");
+                }
+                Err(e) => tracing::warn!(error = %e, "TLS files changed but cannot be used"),
+            }
+        }
+    }
 }
 
 /// Server configuration from PEM files: certificate chain, private key and,
@@ -141,7 +193,7 @@ pub struct Peer(pub Option<Arc<Caller>>);
 
 impl Peer {
     /// The caller at the other end of a TLS connection.
-    pub fn of(stream: &TlsStream<TcpStream>) -> Self {
+    pub fn of(stream: &TlsStream<Conn>) -> Self {
         let certs = stream.get_ref().1.peer_certificates();
         Peer(
             certs
@@ -155,27 +207,27 @@ impl Peer {
 /// handshake. Handshakes run concurrently, so a client that connects and
 /// stays silent does not hold up the others.
 pub struct TlsListener {
-    ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    ready: mpsc::Receiver<(TlsStream<Conn>, SocketAddr)>,
     local_addr: io::Result<SocketAddr>,
 }
 
 impl TlsListener {
     /// Start accepting on `tcp`. Must be called inside a Tokio runtime;
-    /// accepting stops when the listener is dropped.
-    pub fn new(mut tcp: TcpListener, config: Arc<ServerConfig>) -> Self {
+    /// accepting stops when the listener is dropped. Every handshake uses the
+    /// latest `config`.
+    pub fn new(mut tcp: Front, config: watch::Receiver<Arc<ServerConfig>>) -> Self {
         let local_addr = tcp.local_addr();
         let (tx, ready) = mpsc::channel(MAX_HANDSHAKES);
-        let acceptor = TlsAcceptor::from(config);
         let slots = Arc::new(Semaphore::new(MAX_HANDSHAKES));
         tokio::spawn(async move {
             loop {
                 let slot = slots.clone().acquire_owned().await.expect("never closed");
                 let (stream, addr) = tokio::select! {
-                    // axum's accept: retries on errors such as EMFILE
                     conn = Listener::accept(&mut tcp) => conn,
                     () = tx.closed() => return,
                 };
-                let (tx, acceptor) = (tx.clone(), acceptor.clone());
+                let tx = tx.clone();
+                let acceptor = TlsAcceptor::from(config.borrow().clone());
                 tokio::spawn(async move {
                     let _slot = slot;
                     match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
@@ -195,7 +247,7 @@ impl TlsListener {
 }
 
 impl Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = TlsStream<Conn>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {

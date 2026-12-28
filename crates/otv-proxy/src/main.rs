@@ -88,6 +88,14 @@ struct TlsArgs {
 }
 
 fn read_key(path: &Path) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).map_or(0, |m| m.permissions().mode());
+        if mode & 0o007 != 0 && path.extension().is_some_and(|e| e == "key") {
+            tracing::warn!(key = %path.display(), "private key is accessible to every user of this host");
+        }
+    }
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -160,6 +168,19 @@ enum Cmd {
         /// connections are closed after the same time.
         #[arg(long, env = "OTV_HEADER_TIMEOUT_SECS", default_value_t = 20)]
         header_timeout_secs: u64,
+        /// Seconds a caller may take nothing of its answer before the
+        /// connection is closed.
+        #[arg(long, env = "OTV_WRITE_TIMEOUT_SECS", default_value_t = 30)]
+        write_timeout_secs: u64,
+        /// Open connections per client address (IPv6: per /64). Default: half
+        /// of all connections. Raise it if every caller comes through one
+        /// load balancer.
+        #[arg(long, env = "OTV_MAX_CONNECTIONS_PER_ADDRESS")]
+        max_connections_per_address: Option<usize>,
+        /// Seconds to finish requests in flight after SIGTERM. A second signal
+        /// ends the wait.
+        #[arg(long, env = "OTV_DRAIN_TIMEOUT_SECS", default_value_t = 300)]
+        drain_timeout_secs: u64,
         /// Seconds a caller has to send its request body.
         #[arg(long, env = "OTV_BODY_TIMEOUT_SECS", default_value_t = 30)]
         body_timeout_secs: u64,
@@ -281,6 +302,32 @@ fn check_upstream(raw: &str, allow_plaintext: bool) -> Result<String, Box<dyn st
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+/// How often the TLS files are checked for a renewed certificate.
+const TLS_RELOAD_EVERY: Duration = Duration::from_secs(30);
+
+/// Unmasked requests are in this process's memory. Keep them out of core
+/// dumps, and out of reach of other processes of the same user (`ptrace`,
+/// `/proc/<pid>/mem`). Root can still read them.
+fn protect_memory() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{setrlimit, Resource, Rlimit};
+        let none = Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        if let Err(e) = setrlimit(Resource::Core, none) {
+            tracing::warn!(error = %e, "core dumps could not be turned off");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(error = %e, "memory is readable by other processes of this user");
+    }
+}
+
 /// Raise the limit on open files as far as allowed. Returns the limit.
 fn raise_open_files() -> usize {
     #[cfg(unix)]
@@ -347,9 +394,17 @@ async fn echo(
     }))
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    // Before anything else starts threads or opens files: this one reads
+    // hostile input, and gives up its rights first.
+    let result = if std::env::args_os().nth(1).is_some_and(|a| a == "read-pdf") {
+        otv_proxy::pdf::read_stdin().map_err(Into::into)
+    } else {
+        tokio::runtime::Runtime::new()
+            .map_err(Into::into)
+            .and_then(|rt| rt.block_on(run()))
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -373,7 +428,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     match Cli::parse().cmd {
-        Cmd::ReadPdf => otv_proxy::pdf::read_stdin()?,
+        Cmd::ReadPdf => unreachable!("handled in main"),
         Cmd::Serve {
             listen,
             upstream,
@@ -383,6 +438,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_body_memory,
             queue_timeout_secs,
             header_timeout_secs,
+            write_timeout_secs,
+            max_connections_per_address,
+            drain_timeout_secs,
             body_timeout_secs,
             audit_log,
             audit_key,
@@ -393,14 +451,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             pdf,
             tls,
         } => {
-            let tls_config = match (&tls.tls_cert, &tls.tls_key) {
-                (Some(cert), Some(key)) => Some(otv_proxy::tls::server_config(
+            protect_memory();
+            let tls_files = match (tls.tls_cert, tls.tls_key) {
+                (Some(cert), Some(key)) => Some(otv_proxy::tls::TlsFiles {
                     cert,
                     key,
-                    tls.tls_client_ca.as_deref(),
-                )?),
+                    client_ca: tls.tls_client_ca.clone(),
+                }),
                 _ => None,
             };
+            let tls_config = tls_files.as_ref().map(|f| f.load()).transpose()?;
             check_listen(listen, tls_config.is_some(), tls.allow_plaintext)?;
             let upstream = check_upstream(&upstream, allow_plaintext_upstream)?;
             let via = upstream_proxy
@@ -430,7 +490,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 require_client_cert: tls.tls_client_ca.is_some(),
                 request_slots: otv_proxy::request_slots(max_requests),
+                max_requests,
                 body_memory: otv_proxy::BodyMemory::new(max_body_memory),
+                mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
                 queue_timeout: Duration::from_secs(queue_timeout_secs),
                 body_timeout: Duration::from_secs(body_timeout_secs),
                 metrics: Default::default(),
@@ -443,14 +505,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, tls = tls_config.is_some(), client_certs = state.require_client_cert, %upstream, audit = %audit_log.display(), head = %audit.head(), "otv-proxy listening");
-            match tls_config {
-                Some(config) => {
-                    let listener = otv_proxy::tls::TlsListener::new(listener, config);
-                    server::serve(listener, router(state), limits, shutdown_signal()).await;
+            let per_address =
+                max_connections_per_address.unwrap_or(limits.max_connections.div_ceil(2));
+            let write_timeout = Duration::from_secs(write_timeout_secs);
+            let front = server::Front::new(listener, per_address, write_timeout);
+            let hurry = async {
+                tokio::select! {
+                    () = shutdown_signal() => {}
+                    () = tokio::time::sleep(Duration::from_secs(drain_timeout_secs)) => {}
                 }
-                None => {
-                    server::serve(listener, router(state), limits, shutdown_signal()).await;
+            };
+            let app = router(state);
+            let cut = match tls_files.zip(tls_config) {
+                Some((files, config)) => {
+                    let (reloaded, config) = tokio::sync::watch::channel(config);
+                    tokio::spawn(files.watch(TLS_RELOAD_EVERY, reloaded));
+                    let listener = otv_proxy::tls::TlsListener::new(front, config);
+                    server::serve(listener, app, limits, shutdown_signal(), hurry).await
                 }
+                None => server::serve(front, app, limits, shutdown_signal(), hurry).await,
+            };
+            if cut > 0 {
+                tracing::warn!(
+                    connections = cut,
+                    "stopped before every request was finished"
+                );
             }
         }
         Cmd::Scan { policy } => {
@@ -506,7 +585,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Cmd::Health { url, ca } => {
-            let mut client = reqwest::Client::builder().timeout(Duration::from_secs(3));
+            let mut client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3));
             if let Some(path) = ca {
                 let pem = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 client = client.add_root_certificate(reqwest::Certificate::from_pem(&pem)?);

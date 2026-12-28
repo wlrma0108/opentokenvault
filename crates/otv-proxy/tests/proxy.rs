@@ -61,7 +61,9 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
         )),
         require_client_cert: false,
         request_slots: otv_proxy::request_slots(8),
+        max_requests: 8,
         body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
+        mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
         queue_timeout: std::time::Duration::from_millis(300),
         body_timeout: std::time::Duration::from_millis(500),
         metrics: Default::default(),
@@ -738,4 +740,133 @@ async fn numbers_leave_as_they_were_written() {
     assert!(!out.to_string().contains("9001011234567"), "{out}");
     let out = send(r#"{"$serde_json::private::Number":"홍길동 900101-1234567"}"#).await;
     assert!(!out.to_string().contains("900101-1234567"), "{out}");
+}
+
+/// Entries of an event, once there are `n`.
+async fn logged(h: &Harness, event: &str, n: usize) -> Vec<Value> {
+    for _ in 0..100 {
+        let text = std::fs::read_to_string(&h.audit_path).unwrap();
+        let all = text.lines().map(|l| serde_json::from_str(l).unwrap());
+        let found: Vec<Value> = all.filter(|e: &Value| e["event"] == event).collect();
+        if found.len() >= n {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no {n} {event} entries");
+}
+
+#[tokio::test]
+async fn a_caller_that_hangs_up_leaves_an_outcome() {
+    async fn slow() {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    let app = Router::new().fallback(slow);
+    let h = harness_for(1024, Policy::default(), app).await;
+    let req = reqwest::Client::new().post(&h.proxy).body("hi");
+    let gone = req.timeout(std::time::Duration::from_millis(300));
+    assert!(gone.send().await.is_err());
+    let sent = logged(&h, "egress", 1).await;
+    let result = logged(&h, "egress_result", 1).await;
+    assert_eq!(result[0]["request_id"], sent[0]["request_id"]);
+    assert_eq!(
+        result[0]["detail"],
+        json!({"error": "cancelled", "sent": true})
+    );
+}
+
+#[tokio::test]
+async fn headers_for_this_hop_stay_here() {
+    async fn names(headers: HeaderMap) -> String {
+        let names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
+        names.join(" ")
+    }
+    let app = Router::new().fallback(names);
+    let h = harness_for(1024, Policy::default(), app).await;
+    let got = reqwest::Client::new()
+        .post(&h.proxy)
+        .header("proxy-authorization", "Basic aW50ZXJuYWw6cHc=")
+        .header("expect", "100-continue")
+        .header("connection", "X-Hop, keep-alive")
+        .header("x-hop", "1")
+        .header("x-kept", "1")
+        .body("hi")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(got.contains("x-kept"), "{got}");
+    for name in ["proxy-authorization", "expect", "x-hop"] {
+        assert!(!got.contains(name), "{got}");
+    }
+}
+
+#[tokio::test]
+async fn redirects_only_lead_back_through_the_proxy() {
+    use axum::http::{header::LOCATION, StatusCode};
+    async fn to(headers: HeaderMap) -> (StatusCode, [(axum::http::HeaderName, String); 1]) {
+        let host = headers["host"].to_str().unwrap();
+        let to = headers["x-to"].to_str().unwrap().replace("SELF", host);
+        (StatusCode::PERMANENT_REDIRECT, [(LOCATION, to)])
+    }
+    let app = Router::new().fallback(to);
+    let h = harness_for(1024, Policy::default(), app).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for (to, expect) in [
+        ("http://SELF/v2/x?a=1", Some("/v2/x?a=1")),
+        ("/v2", Some("/v2")),
+        ("next", Some("/v1/next")),
+        ("http://SELF", Some("/")),
+        ("http://elsewhere.example/v2", None),
+        ("//elsewhere.example/v2", None),
+        ("http://SELF//elsewhere.example", None),
+        ("https://SELF/v2", None),
+    ] {
+        let url = format!("{}/v1/a", h.proxy);
+        let resp = client.post(url).header("x-to", to).send().await.unwrap();
+        assert_eq!(resp.status(), 308);
+        let got = resp.headers().get(LOCATION).map(|v| v.to_str().unwrap());
+        assert_eq!(got, expect, "{to}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_breaks_off_is_not_called_too_large() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = harness().await;
+    let addr = h.proxy.strip_prefix("http://").unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST / HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n")
+        .await
+        .unwrap();
+    let mut got = [0; 64];
+    let n = s.read(&mut got).await.unwrap();
+    assert!(got[..n].starts_with(b"HTTP/1.1 400"));
+    let blocked = logged(&h, "egress_blocked", 1).await;
+    assert_eq!(blocked[0]["detail"]["reason"], "body_incomplete");
+}
+
+#[tokio::test]
+async fn nothing_leaves_once_the_log_file_is_gone() {
+    let h = harness().await;
+    let post = || reqwest::Client::new().post(&h.proxy).body("hi").send();
+    assert_eq!(post().await.unwrap().status(), 200);
+    let aside = h.audit_path.with_extension("moved");
+    std::fs::rename(&h.audit_path, &aside).unwrap();
+    assert_eq!(post().await.unwrap().status(), 503);
+    // put back: goes on where it was
+    std::fs::rename(&aside, &h.audit_path).unwrap();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if post().await.unwrap().status() == 200 {
+            audit::verify(&h.audit_path).unwrap();
+            return;
+        }
+    }
+    panic!("did not recover");
 }

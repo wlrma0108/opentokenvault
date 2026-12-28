@@ -35,9 +35,14 @@ x509-parser = "0.18"
 time = { workspace = true, features = ["parsing", "macros"] }
 pdf_oxide = { version = "0.3.78", default-features = false, features = ["legacy-crypto"] }
 sha2.workspace = true
+http-body-util = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+seccompiler = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
