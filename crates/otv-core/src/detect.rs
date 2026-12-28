@@ -369,6 +369,9 @@ impl Detector {
     /// column counts as context for every cell below it.
     pub fn scan(&self, text: &str) -> Vec<Finding> {
         let mut found = self.scan_running_text(text);
+        // Kept apart until the end: putting each one in its place in `found`
+        // takes quadratic time on a table of many rows.
+        let mut in_cells = Vec::new();
         for table in table::tables(text, |cell| self.field_label(cell)) {
             // "계좌번호" next to "고객명" is a header, not a customer
             found.retain(|f| f.kind != PiiKind::Name || !table.header.contains(&f.start));
@@ -378,10 +381,14 @@ impl Detector {
                     f.end += cell.start;
                     let at = found.partition_point(|g| g.end <= f.start);
                     if found.get(at).is_none_or(|g| g.start >= f.end) {
-                        found.insert(at, f);
+                        in_cells.push(f);
                     }
                 }
             }
+        }
+        if !in_cells.is_empty() {
+            found.extend(in_cells);
+            found.sort_by_key(|f| f.start);
         }
         found
     }
@@ -1979,5 +1986,21 @@ mod tests {
             Detector::new().scan(&part.repeat(20_000));
         }
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn long_tables_take_linear_time() {
+        let rows = |n: usize| "고객명,이메일\n".to_owned() + &"홍길동,a@b.kr\n".repeat(n);
+        let d = Detector::new();
+        let time = |n: usize| {
+            let text = rows(n);
+            let started = std::time::Instant::now();
+            assert_eq!(d.scan(&text).len(), 2 * n);
+            started.elapsed()
+        };
+        let best = |n| time(n).min(time(n));
+        // linear: 10 times as long; one insertion at a time: 26
+        let (small, large) = (best(16_000), best(160_000));
+        assert!(large < small * 16, "{small:?} {large:?}");
     }
 }
