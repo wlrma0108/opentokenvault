@@ -129,6 +129,7 @@ enum Pdf {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // there is only ever one
 enum Cmd {
     /// Run the proxy.
     Serve {

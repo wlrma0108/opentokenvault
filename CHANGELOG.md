@@ -11,11 +11,15 @@ and credentials on their way to LLM APIs.
   Field names, column headers and roles (고객, 차주) count as context.
 - **Coverage:** URL, headers, JSON, forms, text, base64 content. PDF
   attachments are replaced by their masked text, read in a separate process.
-- **Fail-closed:** what cannot be inspected or recorded does not leave.
+- **Fail-closed:** what cannot be inspected or recorded does not leave. After
+  a failed write (a full disk) the proxy recovers by itself; `/_otv/readyz`
+  tells whether it can record.
 - **Restore mode:** numbered markers, put back in the answer (also streamed)
   for the caller only. The table lives in memory for one request.
 - **Audit log:** hash chain, Ed25519 signatures, external anchors,
-  `verify-audit`, and `report` for a period as Markdown.
-- **Limits:** requests in flight, body size and time, dot segments in paths.
+  entries synced in groups, `verify-audit`, and `report` for a period as Markdown.
+- **Limits:** requests in flight and body memory (with a short queue), body
+  size, header and body time, dot segments in paths.
+- **JSON numbers** are forwarded digit by digit.
 - **Transport:** TLS and client certificates; plain HTTP only on loopback
   unless `--allow-plaintext` is given.

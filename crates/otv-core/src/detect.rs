@@ -238,7 +238,7 @@ impl Detector {
             account_topic: Regex::new(r"(?i)계좌|통장|입금|송금|이체|(?:^|[^a-z0-9@.:_])account(?-u:\b)")
                 .expect("valid regex"),
             other_number: Regex::new(
-                r"번호|전화|연락|문의|센터|팩스|대표|코드|(?i)(?:fax|tel|phone|order|ref|id|no)(?-u:\b)",
+                r"번호|금액|일시|일자|날짜|시각|전화|연락|문의|센터|팩스|대표|코드|(?i)(?:fax|tel|phone|order|ref|id|no)(?-u:\b)",
             )
             .expect("valid regex"),
             own_number: Regex::new(r"(?:계좌|카드|통장) ?번호").expect("valid regex"),
@@ -857,7 +857,7 @@ impl Detector {
                         if !text[..start].ends_with('+')
                             && (Self::has_context(&self.account_context, text, start)
                                 || self.next_to_bank(text, start, end)
-                                || (j > i || end - start > 10)
+                                || (j > i || end - start > 10 && !is_date(&text[start..end]))
                                     && !chained(text, start, end)
                                     && self.about(topic, text, start)) =>
                     {
@@ -1151,6 +1151,14 @@ fn is_hangul(c: char) -> bool {
 
 fn digit_at(bytes: &[u8], at: usize) -> bool {
     bytes.get(at).is_some_and(u8::is_ascii_digit)
+}
+
+/// `20261214150203`: begins with a date, as times and order numbers do.
+fn is_date(digits: &str) -> bool {
+    let part = |r| digits.get(r).and_then(|d: &str| d.parse::<u32>().ok());
+    is_year(&digits[..4])
+        && part(4..6).is_some_and(|m| (1..=12).contains(&m))
+        && part(6..8).is_some_and(|d| (1..=31).contains(&d))
 }
 
 /// `2024`: a year, as in a list of years.
