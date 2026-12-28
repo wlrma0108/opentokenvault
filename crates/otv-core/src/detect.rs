@@ -188,8 +188,6 @@ pub struct Detector {
     address: Regex,
     names: crate::names::NameDetector,
     secrets: crate::secrets::SecretDetector,
-    /// Current calendar year: RRNs with a future birth date are rejected.
-    this_year: u32,
 }
 
 /// Characters before a candidate searched for a keyword.
@@ -262,7 +260,6 @@ impl Detector {
             address: Regex::new(&address_pattern()).expect("valid regex"),
             names: crate::names::NameDetector::new(),
             secrets: crate::secrets::SecretDetector::new(),
-            this_year: current_year(),
         }
     }
 
@@ -1080,6 +1077,8 @@ impl Detector {
     /// 7-digit group after any separator (`900101-1234567`), taken from the
     /// shared digit chains.
     fn scan_rrns(&self, text: &str, chains: &[Vec<(usize, usize)>], accepted: &mut Accepted) {
+        // asked every time: the proxy runs across New Year
+        let this_year = current_year();
         for groups in chains {
             let mut i = 0;
             while i < groups.len() {
@@ -1091,7 +1090,7 @@ impl Detector {
                 };
                 match cand {
                     Some((start, end, j))
-                        if rrn_plausible(&text[start..end], self.this_year)
+                        if rrn_plausible(&text[start..end], this_year)
                             && (j > i || !self.part_of_figure(text, start, end))
                             && !accepted.overlaps(start, end) =>
                     {
