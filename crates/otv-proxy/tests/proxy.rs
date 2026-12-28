@@ -707,3 +707,35 @@ async fn ready_while_the_audit_log_can_be_written() {
         .unwrap();
     assert!(m.text().await.unwrap().contains("otv_audit_writable 1"));
 }
+
+#[tokio::test]
+async fn numbers_leave_as_they_were_written() {
+    let h = harness().await;
+    let send = |body: &'static str| {
+        let req = reqwest::Client::new()
+            .post(&h.proxy)
+            .header("content-type", "application/json")
+            .body(body);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    for body in [
+        r#"{"id":12345678901234567890123,"p":0.10,"t":1.0,"e":1e+400,"n":-0,"f":2.50e-3}"#,
+        r#"[1e+5,123456789012345678.123456789012345678]"#,
+    ] {
+        assert_eq!(send(body).await["body"], body);
+    }
+    // only the exponent is spelled in one way
+    assert_eq!(send("[1E400]").await["body"], "[1e+400]");
+    // still inspected
+    let out = send(r#"{"a":9001011234567,"b":4111111111111111.0}"#).await;
+    let out = out["body"].as_str().unwrap();
+    assert!(
+        !out.contains("9001011234567") && !out.contains("4111111111111111"),
+        "{out}"
+    );
+    // the parser's private name for a number is no way around the inspection
+    let out = send(r#"{"$serde_json::private::Number":"9001011234567"}"#).await;
+    assert!(!out.to_string().contains("9001011234567"), "{out}");
+    let out = send(r#"{"$serde_json::private::Number":"홍길동 900101-1234567"}"#).await;
+    assert!(!out.to_string().contains("900101-1234567"), "{out}");
+}

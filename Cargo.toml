@@ -18,7 +18,8 @@ base64 = "0.22"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a masked request keeps the field order the client wrote
-serde_json = { version = "1", features = ["preserve_order"] }
+# arbitrary_precision: and its numbers, digit by digit
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 hex = "0.4"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
