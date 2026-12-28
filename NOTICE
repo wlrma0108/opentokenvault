@@ -1,0 +1,5 @@
+OpenTokenVault
+
+crates/otv-core/src/words.txt, endings.txt and nouns.txt are lists of words
+selected from mecab-ko-dic 2.1.1 (https://bitbucket.org/eunjeon/mecab-ko-dic),
+licensed under the Apache License 2.0, by bench/external/build_words.py.

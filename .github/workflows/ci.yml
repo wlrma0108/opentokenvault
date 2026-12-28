@@ -47,6 +47,7 @@ jobs:
           python build_sets.py blind2
           python evaluate.py blind2 --systems otv --label ci
           python check_floors.py out/blind2/results-ci.json
+          python conversations.py blind --check
 
   audit:
     runs-on: ubuntu-latest

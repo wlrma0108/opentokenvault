@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -46,7 +47,56 @@ const OLDER_GIVEN: &str = "영자|정자|순자|옥자|춘자|경자|숙자|명�
 
 /// Words of CRM and banking text that look like a name to the syllable model
 /// and that the learned tables lack.
-const CRM_WORDS: &[&str] = &["배정", "사은품", "연소득", "유효성", "하소연"];
+const CRM_WORDS: &[&str] = &[
+    "배정",
+    "사은품",
+    "연소득",
+    "유효성",
+    "하소연",
+    // read as names in the tuning half of the finance Q&A and dialogue sets
+    "주유비",
+    "이태원",
+    "한옥마",
+    "원이지",
+    "형이지",
+    "편이지",
+    "형이라",
+    "전이라",
+    "신이라",
+    "금이나",
+    "반이나",
+    "국이나",
+    "공이나",
+    "인스타",
+    "라이트",
+    "나이스",
+    "모멘텀",
+    "부띠끄",
+    "유지율",
+    "반영이",
+    "배정은",
+    "사양은",
+    "인턴십",
+    "임대인",
+    "유채꽃",
+    "주지만",
+    "가지만",
+    "오지만",
+    "두지만",
+    "온스만",
+    "모바일",
+    "고효율",
+    "상담사",
+    "상호명",
+    "당해연",
+    "제기하",
+    "부탁드",
+    "부팀장",
+    "부담임",
+    "한바퀴",
+    "하느",
+    "상무",
+];
 
 /// Log-odds a word needs behind a role: lower than [`SYL_THRESHOLD`], since
 /// the role is evidence too; higher if ordinary text uses the word.
@@ -58,6 +108,26 @@ const HONORIFICS: &str = "님|씨|고객님|회원님";
 
 /// Titles that follow a name after exactly one space (`박원순 시장`).
 const TITLES: &str = "고객|회원|선생님|교수|대표이사|대표|사장|회장|부회장|이사장|상무|전무|부장|차장|과장|대리|주임|팀장|실장|본부장|원장|소장|국장|센터장|지점장|점장|행장|의원|장관|차관|대통령|총리|위원장|시장|군수|구청장|도지사|감독|코치|기자|앵커|작가|변호사|판사|검사|여사|전 대통령|전 대표|당선인|후보|총재|총장";
+
+/// Titles that are also everyday nouns after an ordinary word ("부동산 시장",
+/// "신규 고객"), so they are weaker evidence than "의원" or "님".
+const WEAK_TITLES: &str =
+    "시장|고객|회원|대표|후보|작가|여사|기자|의원|원장|소장|국장|실장|팀장|점장|회장|이사장";
+
+/// Surnames that are hardly ever a word of their own, so that "박 시장" is a
+/// person and "금 시장" is not.
+const PLAIN_SURNAMES: &str = "김|이|박|최|정|강|조|윤|장|임|한|오|서|신|권|황|안|송|홍|유|문|양|손|배|백|허|남|심|노|곽|성|차|우|민|류|나|진|지|엄|채|천|방|공|함|변|염|추|도|석|선|설|마|길|연|표|명|기|반|왕|옥|맹|제|탁|국|어|은|편|용|예|경|봉|사|부";
+
+/// Surnames that do not modify a title as a prefix does (정교수, 부팀장, 신회장).
+const CLEAR_SURNAMES: &str = "김이박최강윤장임오서권황안송홍문양손배백허심노곽류엄채천";
+
+/// Titles that people write right after a surname.
+const JOINED_TITLES: &str =
+    "사장|회장|상무|전무|부장|차장|과장|대리|주임|팀장|실장|교수|원장|소장|국장|의원";
+
+/// What turns a two-syllable noun or verb stem into a longer word:
+/// "조정은", "감소율", "상승하(는)", "예금한".
+const WORD_ENDINGS: &str = "이가은는을를의와과도만에로들적화형별율률비권성일한할하해된된될되돼던인란나라지건기상중장가고며면서국비선용자식";
 
 /// Common words that begin with a surname syllable (prefix match). Written
 /// by hand; [`STOP_WORDS`] adds exact strings learned from KLUE train.
@@ -297,6 +367,16 @@ const STOP: &[&str] = &[
     "베트남",
 ];
 
+/// Ordinary words that begin like a surname, and two-syllable particles and
+/// verb endings. Both come from mecab-ko-dic (Apache-2.0) through
+/// `bench/external/build_words.py`; do not edit by hand.
+static WORDS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| include_str!("words.txt").lines().collect());
+static NOUNS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| include_str!("nouns.txt").lines().collect());
+static ENDINGS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| include_str!("endings.txt").lines().collect());
+
 /// Finds context-backed personal names.
 ///
 /// One pass over word starts: each `surname + 1–2 syllables` candidate is
@@ -315,6 +395,9 @@ pub struct NameDetector {
     left_words: HashSet<&'static str>,
     roles: HashSet<&'static str>,
     known: HashSet<&'static str>,
+    plain_surnames: HashSet<&'static str>,
+    joined_titles: HashSet<&'static str>,
+    weak_title: Regex,
     syl_first: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     syl_second: StdHashMap<char, f32, BuildHasherDefault<Fnv>>,
     /// label right before the candidate (anchored at the end of the window)
@@ -349,6 +432,9 @@ impl NameDetector {
             older_given: OLDER_GIVEN.split('|').collect(),
             roles: ROLES.split('|').collect(),
             known: KNOWN_WORDS.iter().copied().collect(),
+            plain_surnames: PLAIN_SURNAMES.split('|').collect(),
+            joined_titles: JOINED_TITLES.split('|').collect(),
+            weak_title: Regex::new(&format!("^ (?:{WEAK_TITLES})")).expect("valid regex"),
             stop_prefix: STOP.iter().copied().collect(),
             stop_exact: STOP_WORDS.iter().chain(CRM_WORDS).copied().collect(),
             left_words: LEFT_WORDS.iter().copied().collect(),
@@ -403,15 +489,64 @@ impl NameDetector {
         if free_end && self.role_before(text, start) && self.fits_role(&text[start..end], given) {
             return true;
         }
+        let name = &text[start..end];
+        // "이경화님": evidence that only a person gets, enough for a string
+        // that is also a rare dictionary word
+        let honored = rest.trim_start_matches(' ').starts_with(['님', '씨']);
+        let person =
+            honored || labeled || self.left_word(text, start) || self.age_after.is_match(rest);
+        if self.ordinary(name, given, person, honored) {
+            return false;
+        }
         let context = (free_end && self.given.contains(given))
             || (free_end && self.syllable_score(given) > SYL_THRESHOLD)
             || self.left_word(text, start)
             || (next == Some('(') && self.age_after.is_match(rest))
-            || (self.title_may_follow(rest) && self.titled(rest))
+            || (self.title_may_follow(rest)
+                && self.titled(rest)
+                && (!self.weak_title.is_match(rest) || self.looks_given(given)))
             // A quoted value is the whole name, or none: "신용조회" is no 신용조.
             || (labeled
                 && (next.is_none_or(|c| !is_hangul(c)) || !text[..start].ends_with(['"', '\''])));
-        context && !self.stopword(&text[start..end])
+        context && !self.stopword(name)
+    }
+
+    /// Is `name` a dictionary word, or a word plus a particle or ending
+    /// ("조정은", "하잖아")? A known given name after the surname wins, unless
+    /// the whole string is in the dictionary or the word is an everyday noun.
+    fn ordinary(&self, name: &str, given: &str, person: bool, honored: bool) -> bool {
+        let words = &*WORDS;
+        let job = name.ends_with(['장', '사', '원', '자', '임']);
+        let mut ends = name.char_indices().map(|(i, _)| i).skip(1);
+        let (second, third) = (ends.next(), ends.next());
+        let Some(third) = third.filter(|_| ends.next().is_none()) else {
+            // "지성", "유리": also given names, used as stage names
+            return second.is_some()
+                && !self.given.contains(name)
+                && if person {
+                    // "기사님", "부장님" against "여명님", "연진님"
+                    NOUNS.contains(name) || job
+                } else {
+                    words.contains(name)
+                };
+        };
+        (words.contains(name) && !(person && self.looks_given(given) || honored && !job))
+            || (!self.older_given.contains(given)
+                && NOUNS.contains(&name[..third])
+                && name[third..].starts_with(|c| WORD_ENDINGS.contains(c)))
+            || (!self.given.contains(given)
+                && !self.older_given.contains(given)
+                && !(honored && !job)
+                && (ENDINGS.contains(given)
+                    || (words.contains(&name[..third])
+                        && name[third..].starts_with(|c| WORD_ENDINGS.contains(c)))))
+    }
+
+    /// Weak evidence that `given` is a given name, enough next to a title.
+    fn looks_given(&self, given: &str) -> bool {
+        self.given.contains(given)
+            || self.older_given.contains(given)
+            || self.syllable_score(given) > ROLE_THRESHOLD
     }
 
     /// Naive-Bayes log-odds that `surname + given` is a person, from the two
@@ -454,7 +589,7 @@ impl NameDetector {
         if self.given.contains(given) || self.older_given.contains(given) {
             return !self.stop_exact.contains(name);
         }
-        if self.stopword(name) {
+        if self.stopword(name) || (WORDS.contains(name) && name.chars().count() < 4) {
             return false;
         }
         // "정보를", "한도로": a known noun and a particle
@@ -566,8 +701,20 @@ impl NameDetector {
                     &text[i..s_end],
                     "이" | "그" | "저" | "전" | "현" | "고" | "모"
                 )
+                && (self.plain_surnames.contains(&text[i..s_end])
+                    || !self.weak_title.is_match(&text[s_end..]))
             {
                 return Some(s_end);
+            }
+            // surname + title in one word: "최과장님", "김대리가"
+            if slen == 1 && n >= 3 && CLEAR_SURNAMES.contains(&text[i..s_end]) {
+                let title = &text[s_end..ends[2]];
+                let next = text[ends[2]..].chars().next();
+                if self.joined_titles.contains(title)
+                    && next.is_none_or(|c| !is_hangul(c) || PARTICLES.contains(c))
+                {
+                    return Some(s_end);
+                }
             }
             // bare surname + 씨 / 모씨 ("모씨" alone means "someone")
             let after = text[s_end..].chars().next();
@@ -681,5 +828,25 @@ mod tests {
         assert!(names("한국 대표 선수").is_empty());
         assert!(names("이번 사장 인사").is_empty());
         assert!(names("총무부장님").is_empty()); // not at a word start
+    }
+
+    #[test]
+    fn an_everyday_noun_before_market_or_customer_is_not_a_name() {
+        for text in [
+            "원자재 시장의 변동",
+            "부동산 시장은 하락",
+            "고수익 상품과 고소득 고객",
+            "신규 고객, 주택 시장, 금 시장",
+            "금리 조정은 다음 달",
+            "가격이 상승하는 시기",
+            "담당 기사님과 부장님께",
+            "형이라 하잖아",
+        ] {
+            assert!(names(text).is_empty(), "{text}: {:?}", names(text));
+        }
+        assert_eq!(names("박원순 시장은"), vec!["박원순"]);
+        assert_eq!(names("김정은 고객"), vec!["김정은"]);
+        assert_eq!(names("박 시장과 최과장님"), vec!["박", "최"]);
+        assert_eq!(names("연진님, 이경화님"), vec!["연진", "이경화"]);
     }
 }
