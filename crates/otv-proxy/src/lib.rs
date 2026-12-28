@@ -27,6 +27,8 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+pub mod blocked;
+pub mod callers;
 pub mod metrics;
 pub mod pdf;
 pub mod report;
@@ -75,6 +77,12 @@ pub struct AppState {
     pub max_requests: usize,
     /// Memory for the bodies of these requests.
     pub body_memory: BodyMemory,
+    /// What each verified caller may have of the two.
+    pub callers: callers::Callers,
+    /// Memory for answers that are collected to be restored.
+    pub answer_memory: BodyMemory,
+    /// Records refused requests.
+    pub blocked: blocked::Blocked,
     /// Memory for the documents being masked ([`MASK_MEMORY`]).
     pub mask_memory: BodyMemory,
     /// How long a request waits for either before it gets `503`.
@@ -134,6 +142,13 @@ impl BodyMemory {
         let kib = kib.clamp(1, self.total);
         let room = self.kib.clone().acquire_many_owned(kib);
         room.await.expect("never closed")
+    }
+
+    /// [`BodyMemory::reserve`] without waiting.
+    fn try_reserve(&self, bytes: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        let kib = kib.clamp(1, self.total);
+        self.kib.clone().try_acquire_many_owned(kib).ok()
     }
 }
 
@@ -306,8 +321,9 @@ async fn admit(State(st): State<AppState>, req: Request, next: Next) -> Response
         req.uri().path(),
         &mut MaskStats::new(),
     ));
+    let name = caller.as_ref().map(|c| c.name.clone());
     let detail = json!({"method": method, "path": path, "caller": caller.map(|c| c.to_json()), "reason": reason});
-    let _ = record(&st.audit, "egress_blocked", &request_id, detail).await;
+    st.blocked.record(reason, name, &request_id, detail).await;
     st.metrics.blocked(reason);
     error(status, &request_id, msg)
 }
@@ -631,7 +647,8 @@ fn mask_body(
 
 async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let request_id = new_request_id();
-    let caller = caller(&req).map(|c| c.to_json());
+    let app = caller(&req);
+    let caller = app.as_ref().map(|c| c.to_json());
 
     let (parts, body) = req.into_parts();
     let inspection = || {
@@ -652,8 +669,9 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             detail["header"] = name.into();
         }
         let (st, request_id) = (&st, &request_id);
+        let name = app.as_ref().map(|c| c.name.clone());
         async move {
-            let _ = record(&st.audit, "egress_blocked", request_id, detail).await;
+            st.blocked.record(reason, name, request_id, detail).await;
             st.metrics.blocked(reason);
             error(status, request_id, msg)
         }
@@ -688,12 +706,30 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     }
     let size = body.size_hint().upper().unwrap_or(u64::MAX);
     let size = size.min(st.max_body as u64);
+    // The caller's own share first: while one waits for that, it takes nothing
+    // from the others.
+    let turn = tokio::time::Instant::now() + st.queue_timeout;
+    let place = match &app {
+        Some(app) => {
+            let Ok(place) = tokio::time::timeout_at(turn, st.callers.enter(app, size)).await else {
+                return refuse(
+                    "caller_limit",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many requests of this application in flight",
+                    None,
+                )
+                .await;
+            };
+            Some(place)
+        }
+        None => None,
+    };
     let slots = async {
         let slot = st.request_slots.clone().acquire_owned();
         let slot = slot.await.expect("never closed");
-        Arc::new((slot, st.body_memory.reserve(size).await))
+        Arc::new((place, slot, st.body_memory.reserve(size).await))
     };
-    let Ok(slots) = tokio::time::timeout(st.queue_timeout, slots).await else {
+    let Ok(slots) = tokio::time::timeout_at(turn, slots).await else {
         return refuse(
             "too_many_requests",
             StatusCode::SERVICE_UNAVAILABLE,
@@ -892,11 +928,18 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
     let mut rh = resp.headers().clone();
     strip_hop_by_hop(&mut rh);
     rewrite_location(&mut rh, &st.upstream, &url);
+    let mut progress = answer::Progress::new(&st, &request_id);
+    if parts.method == axum::http::Method::HEAD
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        progress.complete(); // there is no body to wait for
+    }
     let body = match markers {
         None => Body::from_stream(resp.bytes_stream()),
-        Some(markers) => match answer::restored(resp, &mut rh, markers).await {
+        Some(markers) => match answer::restored(resp, &mut rh, markers, &st).await {
             Ok(body) => body,
             Err(e) => {
+                progress.cut("failed");
                 tracing::warn!(%request_id, error = describe(e), "upstream error");
                 st.metrics.upstream_error();
                 return error(
@@ -907,7 +950,7 @@ async fn forward(State(st): State<AppState>, req: Request) -> Response {
             }
         },
     };
-    let mut out = Response::new(body);
+    let mut out = Response::new(progress.follow(body));
     *out.status_mut() = status;
     *out.headers_mut() = rh;
     out.headers_mut().insert(

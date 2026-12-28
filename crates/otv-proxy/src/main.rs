@@ -161,6 +161,16 @@ enum Cmd {
         /// Bytes of request bodies held in memory at the same time.
         #[arg(long, env = "OTV_MAX_BODY_MEMORY", default_value_t = 512 * 1024 * 1024)]
         max_body_memory: usize,
+        /// Requests in flight per application, as named by its client
+        /// certificate. More get 429. Default: half of --max-requests. An
+        /// application also gets no more than half of --max-body-memory.
+        #[arg(long, env = "OTV_MAX_REQUESTS_PER_CALLER")]
+        max_requests_per_caller: Option<usize>,
+        /// Bytes of answers held in memory at the same time to put the
+        /// originals back (restore mode). An answer that finds no room is
+        /// passed on with its markers.
+        #[arg(long, env = "OTV_MAX_ANSWER_MEMORY", default_value_t = 256 * 1024 * 1024)]
+        max_answer_memory: usize,
         /// Seconds a request waits for its turn before it is refused with 503.
         #[arg(long, env = "OTV_QUEUE_TIMEOUT_SECS", default_value_t = 5)]
         queue_timeout_secs: u64,
@@ -187,6 +197,11 @@ enum Cmd {
         /// Audit log path (JSON Lines, hash-chained).
         #[arg(long, env = "OTV_AUDIT_LOG", default_value = "otv-audit.jsonl")]
         audit_log: PathBuf,
+        /// Go on in a new file once the audit log has this many bytes. The full
+        /// one is renamed to <log>.<number of its first entry> and may be moved
+        /// away. 0: never.
+        #[arg(long, env = "OTV_AUDIT_MAX_FILE", default_value_t = 256 * 1024 * 1024)]
+        audit_max_file: u64,
         /// Ed25519 private key (PKCS#8 PEM) that signs every audit entry.
         #[arg(long, env = "OTV_AUDIT_KEY")]
         audit_key: Option<PathBuf>,
@@ -231,7 +246,8 @@ enum Cmd {
         #[command(flatten)]
         policy: PolicyArgs,
     },
-    /// Verify an audit log's hash chain and print its head hash.
+    /// Verify an audit log's hash chain and print its head hash. Completed
+    /// files next to the log (<log>.000000000000, ...) are part of it.
     VerifyAudit {
         path: PathBuf,
         /// A head hash recorded earlier. Fails if that entry is no longer in
@@ -241,6 +257,10 @@ enum Cmd {
         /// Ed25519 public key (PEM). Fails unless every entry is signed by it.
         #[arg(long)]
         public_key: Option<PathBuf>,
+        /// Accept that the first files of the log are missing. Not needed if
+        /// --anchor is the last entry of the missing part.
+        #[arg(long)]
+        partial: bool,
     },
     /// Verify an audit log and describe a period of it as Markdown: what was
     /// sent, masked and refused, by system and by day.
@@ -258,6 +278,9 @@ enum Cmd {
         /// As for verify-audit.
         #[arg(long)]
         public_key: Option<PathBuf>,
+        /// As for verify-audit.
+        #[arg(long)]
+        partial: bool,
     },
     /// Demo upstream that echoes what it receives (for local demos only).
     EchoUpstream {
@@ -436,6 +459,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             allow_plaintext_upstream,
             max_requests,
             max_body_memory,
+            max_requests_per_caller,
+            max_answer_memory,
             queue_timeout_secs,
             header_timeout_secs,
             write_timeout_secs,
@@ -443,6 +468,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             drain_timeout_secs,
             body_timeout_secs,
             audit_log,
+            audit_max_file,
             audit_key,
             policy,
             max_body,
@@ -468,14 +494,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(reqwest::Proxy::all)
                 .transpose()?;
             let policy = policy.load()?;
-            let audit = Arc::new(match &audit_key {
+            let signer = match &audit_key {
                 Some(path) => {
                     let signer = AuditSigner::from_pem(&read_key(path)?)?;
                     tracing::info!(key_id = %signer.verifier().key_id(), "audit entries are signed");
-                    otv_core::AuditLog::open_signed(&audit_log, signer)?
+                    Some(signer)
                 }
-                None => otv_core::AuditLog::open(&audit_log)?,
-            });
+                None => None,
+            };
+            let options = otv_core::LogOptions {
+                signer,
+                max_file: audit_max_file,
+            };
+            let audit = Arc::new(otv_core::AuditLog::open_with(&audit_log, options)?);
+            if audit.missing_before() > 0 {
+                tracing::warn!(
+                    first = audit.missing_before(),
+                    "the audit log starts in the middle; expected only if its earlier files were moved to an archive"
+                );
+            }
             let state = AppState {
                 client: upstream_client(Duration::from_secs(timeout_secs), via)?,
                 upstream: upstream.clone(),
@@ -492,6 +529,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 request_slots: otv_proxy::request_slots(max_requests),
                 max_requests,
                 body_memory: otv_proxy::BodyMemory::new(max_body_memory),
+                callers: otv_proxy::callers::Callers::new(
+                    max_requests_per_caller.unwrap_or(max_requests.div_ceil(2)),
+                    max_body_memory / 2,
+                ),
+                answer_memory: otv_proxy::BodyMemory::new(max_answer_memory),
+                blocked: otv_proxy::blocked::Blocked::new(
+                    audit.clone(),
+                    otv_proxy::blocked::WINDOW,
+                ),
                 mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
                 queue_timeout: Duration::from_secs(queue_timeout_secs),
                 body_timeout: Duration::from_secs(body_timeout_secs),
@@ -546,16 +592,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             path,
             anchor,
             public_key,
+            partial,
         } => {
             let key = audit_verifier(public_key.as_deref())?;
-            match audit::verify_with(&path, anchor.as_deref(), key.as_ref()) {
+            let checks = otv_core::Checks {
+                anchor: anchor.as_deref(),
+                key: key.as_ref(),
+                partial,
+            };
+            match audit::verify_with(&path, checks) {
                 Ok(r) => {
                     let signed = match &key {
                         Some(k) => format!(" signed_by={}", k.key_id()),
                         None if r.signed => " signatures=unchecked (pass --public-key)".into(),
                         None => String::new(),
                     };
-                    println!("OK entries={} head={}{signed}", r.entries, r.head_hash);
+                    let first = match r.first_seq {
+                        0 => String::new(),
+                        n => format!(" first={n} (earlier files missing)"),
+                    };
+                    println!(
+                        "OK entries={} files={}{first} head={}{signed}",
+                        r.entries, r.files, r.head_hash
+                    );
                 }
                 Err(e) => {
                     eprintln!("TAMPERED: {e}");
@@ -569,12 +628,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             to,
             anchor,
             public_key,
+            partial,
         } => {
             let options = otv_proxy::report::Options {
                 from,
                 to,
                 anchor,
                 key: audit_verifier(public_key.as_deref())?,
+                partial,
             };
             match otv_proxy::report::render(&path, &options) {
                 Ok(report) => print!("{report}"),

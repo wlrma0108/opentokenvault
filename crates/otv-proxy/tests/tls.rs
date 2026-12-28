@@ -65,6 +65,9 @@ async fn harness(mutual: bool) -> Harness {
     let upstream = format!("http://{}", l.local_addr().unwrap());
     let app = Router::new().fallback(move |body: String| async move {
         seen.fetch_add(1, Ordering::SeqCst);
+        if body == "slow" {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
         body
     });
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -78,11 +81,12 @@ async fn harness(mutual: bool) -> Harness {
     let config = tls::server_config(&cert, &key, mutual.then_some(client_ca.as_path())).unwrap();
 
     let audit_path = dir.path().join("audit.jsonl");
+    let audit = Arc::new(AuditLog::open(&audit_path).unwrap());
     let state = AppState {
         client: otv_proxy::upstream_client(Duration::from_secs(5), None).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(Policy::default()).unwrap()),
-        audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
+        audit: audit.clone(),
         mask_slots: otv_proxy::mask_slots(),
         max_body: 64 * 1024,
         allow_binary: false,
@@ -90,6 +94,9 @@ async fn harness(mutual: bool) -> Harness {
         require_client_cert: mutual,
         request_slots: otv_proxy::request_slots(8),
         max_requests: 8,
+        callers: otv_proxy::callers::Callers::new(4, 1024 * 1024),
+        answer_memory: otv_proxy::BodyMemory::new(4 * 1024 * 1024),
+        blocked: otv_proxy::blocked::Blocked::new(audit, std::time::Duration::from_millis(400)),
         body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
         mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
         queue_timeout: std::time::Duration::from_millis(300),
@@ -169,6 +176,26 @@ async fn caller_certificate_is_recorded_in_the_audit_log() {
     let fp = e["detail"]["caller"]["cert_sha256"].as_str().unwrap();
     assert_eq!(fp.len(), 64);
     audit::verify(&h.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn one_application_cannot_take_every_place() {
+    let h = harness(true).await;
+    let loans = client(&h.ca.pem, Some(h.ca.sign("loans", &[])));
+    let cards = client(&h.ca.pem, Some(h.ca.sign("cards", &[])));
+    let post = |c: &reqwest::Client, body: &'static str| {
+        let req = c.post(&h.url).body(body).send();
+        async { req.await.unwrap().status().as_u16() }
+    };
+    let slow = futures_util::future::join_all((0..4).map(|_| post(&loans, "slow")));
+    let others = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::join!(post(&loans, "x"), post(&cards, "x"))
+    };
+    let (slow, others) = tokio::join!(slow, others);
+    assert_eq!(slow, [200; 4]);
+    assert_eq!(others, (429, 200));
+    assert_eq!(post(&loans, "x").await, 200);
 }
 
 #[tokio::test]

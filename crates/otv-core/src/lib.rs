@@ -29,7 +29,8 @@ pub mod secrets;
 mod table;
 
 pub use audit::{
-    verify_with, verify_with_anchor, AuditError, AuditLog, AuditSigner, AuditVerifier, VerifyReport,
+    verify_with, verify_with_anchor, AuditError, AuditLog, AuditSigner, AuditVerifier, Checks,
+    LogOptions, VerifyReport,
 };
 pub use detect::{Detector, Finding, PiiKind};
 pub use encoded::{Inspection, PdfReader, Uninspectable};

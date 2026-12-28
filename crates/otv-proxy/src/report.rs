@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use otv_core::audit::{self, AuditEntry, AuditError, AuditVerifier, VerifyReport};
+use otv_core::audit::{self, AuditEntry, AuditError, AuditVerifier, Checks, VerifyReport};
 use otv_core::PiiKind;
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
@@ -29,6 +29,8 @@ pub struct Options {
     pub anchor: Option<String>,
     /// Key that must have signed every entry.
     pub key: Option<AuditVerifier>,
+    /// Accept that the first files of the log are missing.
+    pub partial: bool,
 }
 
 #[derive(Default)]
@@ -40,6 +42,7 @@ struct Sums {
     refused_by_upstream: u64,
     unreachable: u64,
     cancelled: u64,
+    cut: u64,
     blocked: BTreeMap<String, u64>,
 }
 
@@ -62,7 +65,12 @@ pub fn render(path: &Path, o: &Options) -> Result<String, AuditError> {
     let mut listed: Vec<String> = Vec::new();
     let mut range: Option<(u64, u64)> = None;
 
-    let verified = audit::verify_each(path, o.anchor.as_deref(), o.key.as_ref(), |e| {
+    let checks = Checks {
+        anchor: o.anchor.as_deref(),
+        key: o.key.as_ref(),
+        partial: o.partial,
+    };
+    let verified = audit::verify_each(path, checks, |e| {
         let Ok(at) = OffsetDateTime::parse(&e.ts, &Rfc3339).map(|t| t.to_offset(kst)) else {
             return;
         };
@@ -130,6 +138,12 @@ fn add(sums: &mut Sums, e: &AuditEntry) {
             let reason = e.detail["reason"].as_str().unwrap_or("");
             *sums.blocked.entry(reason.to_owned()).or_default() += 1;
         }
+        "egress_blocked_more" => {
+            let reason = e.detail["reason"].as_str().unwrap_or("");
+            let count = e.detail["count"].as_u64().unwrap_or(0);
+            *sums.blocked.entry(reason.to_owned()).or_default() += count;
+        }
+        "egress_answer_cut" => sums.cut += 1,
         _ => {}
     }
 }
@@ -156,13 +170,27 @@ fn write(
         day(o.to, "기록 끝")
     );
     let file = path.file_name().unwrap_or_default().to_string_lossy();
-    let _ = writeln!(s, "- 감사로그: `{file}`, 전체 {}건", verified.entries);
+    let files = match verified.files {
+        1 => String::new(),
+        n => format!(", 파일 {n}개"),
+    };
+    let _ = writeln!(
+        s,
+        "- 감사로그: `{file}`, 전체 {}건{files}",
+        verified.entries
+    );
     if let Some((first, last)) = range {
         let _ = writeln!(s, "- 이 기간의 항목 번호: {first} ~ {last}");
     }
 
     let _ = writeln!(s, "\n## 1. 기록의 무결성\n\n| 확인 | 결과 |\n|---|---|");
-    let _ = writeln!(s, "| 해시체인 | 처음부터 끝까지 이어짐 |");
+    let _ = match verified.first_seq {
+        0 => writeln!(s, "| 해시체인 | 처음부터 끝까지 이어짐 |"),
+        n => writeln!(
+            s,
+            "| 해시체인 | {n}번 항목부터 끝까지 이어짐. **그 앞의 파일은 없음** |"
+        ),
+    };
     let signature = match (&o.key, verified.signed) {
         (Some(k), _) => format!("모든 항목이 키 `{}`의 서명과 일치", k.key_id()),
         (None, true) => "**확인 안 함** (`--public-key`를 주면 확인)".into(),
@@ -192,6 +220,7 @@ fn write(
         "| └ 결과 기록 없음 | {} |",
         all.sent.saturating_sub(known)
     );
+    let _ = writeln!(s, "| 답하는 도중에 끊김 | {} |", all.cut);
     let _ = writeln!(s, "| 보내기 전에 지운 정보 | {} |", all.masked_total());
     let _ = writeln!(s, "| 막은 요청 | {} |", all.blocked_total());
     let _ = writeln!(s, "| 검사하지 못하고 보낸 값 | {} |", all.uninspected);
@@ -244,7 +273,10 @@ fn write(
         }
         let rest = all.blocked_total().saturating_sub(listed.len() as u64);
         if rest > 0 {
-            let _ = writeln!(s, "\n이 밖에 {rest}건이 더 있습니다.");
+            let _ = writeln!(
+                s,
+                "\n이 밖에 {rest}건이 더 있습니다. 같은 이유로 짧은 시간에 되풀이된 요청은 기록에 건수만 남습니다."
+            );
         }
     }
 
@@ -307,6 +339,7 @@ fn reason_ko(reason: &str) -> String {
         "unparsable_json" => "해석할 수 없는 JSON",
         "no_client_certificate" => "클라이언트 인증서 없음",
         "unsafe_path" => "상위 경로로 벗어나는 주소",
+        "caller_limit" => "한 앱의 동시 요청 상한 초과",
         "too_many_requests" => "동시 요청 상한 초과",
         "body_incomplete" => "끝까지 오지 않은 본문",
         "internal_error" => "검사 중 내부 오류",
@@ -343,6 +376,18 @@ mod tests {
         log.append("egress_result", "a", json!({"error": "timeout"}))
             .unwrap();
         log.append(
+            "egress_blocked_more",
+            "",
+            json!({"caller": null, "reason": "body_timeout", "count": 7, "since": ""}),
+        )
+        .unwrap();
+        log.append(
+            "egress_answer_cut",
+            "a",
+            json!({"error": "failed", "bytes": 3}),
+        )
+        .unwrap();
+        log.append(
             "egress_blocked",
             "b",
             json!({"caller": null, "method": "POST", "path": "/v1/a|b<img>", "reason": "body_too_large"}),
@@ -360,13 +405,16 @@ mod tests {
             "| └ 상대가 받아 답함 | 1 |",
             "| └ 연결 실패·시간 초과 | 1 |",
             "| 보내기 전에 지운 정보 | 6 |",
-            "| 막은 요청 | 1 |",
+            "| 막은 요청 | 8 |",
+            "| 본문 수신 시간 초과 | 7 |",
+            "| 답하는 도중에 끊김 | 1 |",
+            "이 밖에 7건이 더",
             "| 검사하지 못하고 보낸 값 | 2 |",
             "| 주민·외국인등록번호 | 4 |",
             "| 전화번호 | 2 |",
             "| 본문 크기 초과 | 1 |",
             "| loan-review | 2 | 6 | 0 | 2 |",
-            "| (확인 안 됨) | 0 | 0 | 1 | 0 |",
+            "| (확인 안 됨) | 0 | 0 | 8 | 0 |",
             "| POST /v1/a¦b‹img› |",
         ] {
             assert!(r.contains(line), "{line} not in\n{r}");

@@ -48,11 +48,12 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
     let upstream = spawn(upstream.route("/redirect", axum::routing::post(redirector))).await;
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
+    let audit = Arc::new(AuditLog::open(&audit_path).unwrap());
     let state = AppState {
         client: otv_proxy::upstream_client(std::time::Duration::from_secs(5), None).unwrap(),
         upstream,
         masker: Arc::new(Masker::new(policy).unwrap()),
-        audit: Arc::new(AuditLog::open(&audit_path).unwrap()),
+        audit: audit.clone(),
         mask_slots: otv_proxy::mask_slots(),
         max_body,
         allow_binary: false,
@@ -62,6 +63,9 @@ async fn harness_for(max_body: usize, policy: Policy, upstream: Router) -> Harne
         require_client_cert: false,
         request_slots: otv_proxy::request_slots(8),
         max_requests: 8,
+        callers: otv_proxy::callers::Callers::new(4, 1024 * 1024),
+        answer_memory: otv_proxy::BodyMemory::new(4 * 1024 * 1024),
+        blocked: otv_proxy::blocked::Blocked::new(audit, std::time::Duration::from_millis(400)),
         body_memory: otv_proxy::BodyMemory::new(1024 * 1024),
         mask_memory: otv_proxy::BodyMemory::new(otv_proxy::MASK_MEMORY),
         queue_timeout: std::time::Duration::from_millis(300),
@@ -746,7 +750,9 @@ async fn numbers_leave_as_they_were_written() {
 async fn logged(h: &Harness, event: &str, n: usize) -> Vec<Value> {
     for _ in 0..100 {
         let text = std::fs::read_to_string(&h.audit_path).unwrap();
-        let all = text.lines().map(|l| serde_json::from_str(l).unwrap());
+        // the last line may be half written
+        let whole = text.split_inclusive('\n').filter(|l| l.ends_with('\n'));
+        let all = whole.map(|l| serde_json::from_str(l).unwrap());
         let found: Vec<Value> = all.filter(|e: &Value| e["event"] == event).collect();
         if found.len() >= n {
             return found;
@@ -869,4 +875,152 @@ async fn nothing_leaves_once_the_log_file_is_gone() {
         }
     }
     panic!("did not recover");
+}
+
+#[tokio::test]
+async fn a_flood_of_refusals_takes_a_few_lines() {
+    let h = harness().await;
+    let c = reqwest::Client::new();
+    for _ in 0..50 {
+        let r = c.post(&h.proxy).body(vec![0xffu8]).send().await.unwrap();
+        assert_eq!(r.status(), 415);
+    }
+    let r = c
+        .post(&h.proxy)
+        .body("{\"a\"")
+        .header("content-type", "application/json");
+    assert_eq!(r.send().await.unwrap().status(), 400);
+    let more = logged(&h, "egress_blocked_more", 1).await;
+    assert_eq!(more[0]["detail"]["reason"], "non_text_body");
+    let count = |e: &Value| e["detail"]["count"].as_u64().unwrap();
+    // a slow machine may need two windows
+    let listed = logged(&h, "egress_blocked", 21).await;
+    let counted: u64 = more.iter().map(count).sum();
+    let other = |e: &&Value| e["detail"]["reason"] == "unparsable_json";
+    assert_eq!(listed.iter().filter(other).count(), 1);
+    assert!(listed.len() as u64 - 1 + counted <= 50 && counted > 0);
+    // the next window lists them one by one again
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let before = logged(&h, "egress_blocked", 1).await.len();
+    c.post(&h.proxy).body(vec![0xffu8]).send().await.unwrap();
+    assert_eq!(logged(&h, "egress_blocked", 1).await.len(), before + 1);
+    audit::verify(&h.audit_path).unwrap();
+}
+
+/// Answers of every shape: whole, broken off, endless, without a body.
+async fn shapes(uri: Uri) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::response::IntoResponse;
+    type Part = Result<&'static str, std::io::Error>;
+    let part = futures_util::stream::iter([Part::Ok("data: {}\n\n")]);
+    match uri.path() {
+        "/broken" => {
+            let end = futures_util::stream::once(async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Part::Err(std::io::ErrorKind::Other.into())
+            });
+            Body::from_stream(futures_util::StreamExt::chain(part, end)).into_response()
+        }
+        "/endless" => {
+            let more = futures_util::stream::pending::<Part>();
+            Body::from_stream(futures_util::StreamExt::chain(part, more)).into_response()
+        }
+        "/chunked" => Body::from_stream(part).into_response(),
+        "/none" => axum::http::StatusCode::NO_CONTENT.into_response(),
+        _ => "whole".into_response(),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_recorded() {
+    for mode in [otv_core::MaskMode::Redact, otv_core::MaskMode::Restore] {
+        let app = Router::new().fallback(shapes);
+        let h = harness_for(1024, Policy::uniform(mode), app).await;
+        let c = reqwest::Client::new();
+        let post = |path: &str| {
+            c.post(format!("{}{path}", h.proxy))
+                .body("고객 홍길동")
+                .send()
+        };
+        for path in ["/whole", "/chunked", "/none"] {
+            post(path).await.unwrap().bytes().await.unwrap();
+        }
+        c.head(&h.proxy).send().await.unwrap();
+        assert!(post("/broken").await.unwrap().bytes().await.is_err());
+        let cut = logged(&h, "egress_answer_cut", 1).await;
+        assert_eq!(cut[0]["detail"], json!({"error": "failed", "bytes": 10}));
+
+        let mut endless = post("/endless").await.unwrap();
+        assert_eq!(endless.chunk().await.unwrap().unwrap().len(), 10);
+        drop(endless);
+        let cut = logged(&h, "egress_answer_cut", 2).await;
+        assert_eq!(cut[1]["detail"], json!({"error": "cancelled", "bytes": 10}));
+        let sent = logged(&h, "egress", 6).await;
+        assert_eq!(cut[1]["request_id"], sent[5]["request_id"]);
+        assert_eq!(cut.len(), 2, "whole answers are not mentioned");
+    }
+}
+
+/// The harness has 4 MiB for answers.
+#[tokio::test]
+async fn an_answer_without_room_keeps_its_markers() {
+    async fn long(uri: Uri, body: String) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let size = match uri.path() {
+            "/short" => 100,
+            "/late" => 3 << 19,
+            _ => 3 << 20,
+        };
+        let text = format!("{body}{}", "x".repeat(size));
+        // the length is known in one case and not in the other
+        if uri.path() != "/long" && uri.path() != "/short" {
+            let late = uri.path() == "/late";
+            let parts: Vec<_> = text
+                .as_bytes()
+                .chunks(100_000)
+                .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+                .collect();
+            let end = futures_util::stream::once(async move {
+                if late {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                }
+                Ok(Bytes::from_static(b"."))
+            });
+            let parts = futures_util::StreamExt::chain(futures_util::stream::iter(parts), end);
+            let body = axum::body::Body::from_stream(parts);
+            return ([("content-type", "text/plain")], body).into_response();
+        }
+        text.into_response()
+    }
+    let policy = Policy::uniform(otv_core::MaskMode::Restore);
+    let h = harness_for(1024, policy, Router::new().fallback(long)).await;
+    let c = reqwest::Client::new();
+    let post = |path: &str| {
+        c.post(format!("{}{path}", h.proxy))
+            .body("고객 홍길동 ")
+            .send()
+    };
+    let start = |b: &Bytes| String::from_utf8_lossy(&b[..40]).into_owned();
+    for path in ["/long", "/chunked"] {
+        let whole = post(path).await.unwrap().bytes().await.unwrap();
+        assert!(start(&whole).starts_with("고객 홍길동 x"), "{path}");
+        // while another one is being collected
+        let other = tokio::spawn(post("/late"));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let second = post(path).await.unwrap().bytes().await.unwrap();
+        assert!(
+            start(&second).starts_with("고객 [REDACTED:NAME_1] x"),
+            "{path}"
+        );
+        assert_eq!(
+            second.len(),
+            whole.len() + "[REDACTED:NAME_1]".len() - "홍길동".len()
+        );
+        let short = post("/short").await.unwrap().bytes().await.unwrap();
+        assert!(start(&short).starts_with("고객 홍길동 x"));
+        let other = other.await.unwrap().unwrap().bytes().await.unwrap();
+        assert!(start(&other).starts_with("고객 홍길동 x"));
+    }
+    let again = post("/long").await.unwrap().bytes().await.unwrap();
+    assert!(start(&again).starts_with("고객 홍길동 x"), "given back");
 }

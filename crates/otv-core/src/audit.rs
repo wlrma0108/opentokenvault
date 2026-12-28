@@ -19,6 +19,12 @@
 //! the key, and a cut-off tail leaves a shorter log whose signatures are all
 //! valid, so anchoring the head hash is still needed against truncation.
 //!
+//! A log that reaches its size limit ([`LogOptions::max_file`]) goes on in a
+//! new file. The full one is renamed to `<file>.<number of its first entry>`
+//! and may then be moved to an archive while the log is in use. The chain runs
+//! across the files, and [`verify`] follows it through all that lie next to
+//! the log.
+//!
 //! The log never contains raw personal data, only counts per kind.
 
 use std::fs::{File, OpenOptions};
@@ -76,6 +82,23 @@ pub enum AuditError {
     /// A key could not be read.
     #[error("invalid {0}: expected an Ed25519 key in PEM form")]
     Key(&'static str),
+    /// Something is wrong in a file that was completed earlier.
+    #[error("{file}: {source}")]
+    InFile {
+        /// Name of the file.
+        file: String,
+        /// What is wrong.
+        source: Box<AuditError>,
+    },
+    /// The first entries are not there.
+    #[error("the log starts at entry {first}: the files before it are missing")]
+    MissingStart {
+        /// Number of the first entry present.
+        first: u64,
+    },
+    /// Earlier files of the log are there, but the log itself is not.
+    #[error("the log is missing although earlier files of it exist")]
+    Missing,
     /// Another process holds the log open for writing.
     #[error("audit log is locked by another writer")]
     Locked,
@@ -204,15 +227,33 @@ impl AuditEntry {
 pub struct VerifyReport {
     /// Number of entries.
     pub entries: u64,
+    /// Number of the first one. Not 0 if earlier files were missing.
+    pub first_seq: u64,
+    /// Number of files read.
+    pub files: usize,
     /// Hash of the last entry (or [`GENESIS`] if empty). Anchor this.
     pub head_hash: String,
     /// The log carries signatures. They were only checked if a key was given.
     pub signed: bool,
 }
 
-/// Verify a log file end to end (chain only).
+/// What to check besides the chain.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Checks<'a> {
+    /// Hash of an entry, recorded externally earlier, that must still be part
+    /// of the chain.
+    pub anchor: Option<&'a str>,
+    /// Key that must have signed every entry.
+    pub key: Option<&'a AuditVerifier>,
+    /// Accept a log whose first files are missing, e.g. deleted after the
+    /// retention period. Also accepted if `anchor` is the last entry of the
+    /// missing part.
+    pub partial: bool,
+}
+
+/// Verify a log end to end (chain only).
 pub fn verify(path: impl AsRef<Path>) -> Result<VerifyReport, AuditError> {
-    verify_with(path, None, None)
+    verify_with(path, Checks::default())
 }
 
 /// Verify the chain *and* that an entry with hash `anchor` (recorded
@@ -221,30 +262,49 @@ pub fn verify_with_anchor(
     path: impl AsRef<Path>,
     anchor: &str,
 ) -> Result<VerifyReport, AuditError> {
-    verify_with(path, Some(anchor), None)
+    let checks = Checks {
+        anchor: Some(anchor),
+        ..Checks::default()
+    };
+    verify_with(path, checks)
 }
 
-/// Verify the chain and, if given, that `anchor` is still part of it and
-/// that every entry is signed by `key`.
-pub fn verify_with(
-    path: impl AsRef<Path>,
-    anchor: Option<&str>,
-    key: Option<&AuditVerifier>,
-) -> Result<VerifyReport, AuditError> {
-    verify_each(path, anchor, key, |_| {})
+/// Verify the chain and whatever else `checks` asks for.
+pub fn verify_with(path: impl AsRef<Path>, checks: Checks<'_>) -> Result<VerifyReport, AuditError> {
+    verify_each(path, checks, |_| {})
 }
 
 /// [`verify_with`], and hand every entry to `visit`. What `visit` collected
 /// means something only if the result is `Ok`.
 pub fn verify_each(
     path: impl AsRef<Path>,
-    anchor: Option<&str>,
-    key: Option<&AuditVerifier>,
+    checks: Checks<'_>,
     mut visit: impl FnMut(&AuditEntry),
 ) -> Result<VerifyReport, AuditError> {
-    let file = File::open(path)?;
+    let Checks {
+        anchor,
+        key,
+        partial,
+    } = checks;
+    let path = path.as_ref();
+    // The log first, then the files before it: if it is renamed in between, we
+    // still hold it, and leave out its new name below.
+    let mut log = BufReader::new(File::open(path)?);
+    let first = first_seq(&mut log)?;
+    let mut earlier = earlier_files(path)?;
+    if let Some(first) = first {
+        if let Some((n, _)) = earlier.last().filter(|(n, _)| *n > first) {
+            return Err(AuditError::Broken {
+                line: 1,
+                reason: format!("the log starts at entry {first}, but an earlier file at {n}"),
+            });
+        }
+        earlier.retain(|(n, _)| *n < first);
+    }
+
     let mut found = anchor.is_none_or(|a| a == GENESIS);
-    let report = verify_reader_with(BufReader::new(file), |line, e| {
+    let mut from_anchor = false;
+    let mut check = |line: usize, e: &AuditEntry| {
         found |= anchor == Some(e.hash.as_str());
         visit(e);
         match key {
@@ -253,8 +313,44 @@ pub fn verify_each(
                 .map_err(|reason| AuditError::Signature { line, reason }),
             None => Ok(()),
         }
-    })?;
-    if !found {
+    };
+    let mut report: Option<VerifyReport> = None;
+    let files = earlier.iter().map(|(_, p)| Some(p)).chain([None]);
+    for file in files {
+        let next = report.as_ref().map(VerifyReport::end);
+        let start = next.is_none();
+        let mut each = |line: usize, e: &AuditEntry| {
+            from_anchor |= start && line == 1 && anchor == Some(e.prev_hash.as_str());
+            check(line, e)
+        };
+        let part = match file {
+            Some(p) => File::open(p)
+                .map_err(AuditError::from)
+                .and_then(|f| verify_reader_with(BufReader::new(f), next, &mut each))
+                .map_err(|source| AuditError::InFile {
+                    file: p.file_name().unwrap_or_default().to_string_lossy().into(),
+                    source: Box::new(source),
+                }),
+            None => verify_reader_with(&mut log, next, &mut each),
+        }?;
+        report = Some(match report {
+            None => part,
+            Some(all) => VerifyReport {
+                entries: all.entries + part.entries,
+                first_seq: all.first_seq,
+                files: all.files + 1,
+                head_hash: part.head_hash,
+                signed: all.signed || part.signed,
+            },
+        });
+    }
+    let report = report.expect("the log itself was read");
+    if report.first_seq > 0 && !partial && !from_anchor {
+        return Err(AuditError::MissingStart {
+            first: report.first_seq,
+        });
+    }
+    if !found && !from_anchor {
         return Err(AuditError::AnchorMissing {
             anchor: anchor.unwrap_or_default().to_owned(),
             entries: report.entries,
@@ -263,11 +359,24 @@ pub fn verify_each(
     Ok(report)
 }
 
+impl VerifyReport {
+    /// Number and `prev_hash` of the entry that comes next.
+    fn end(&self) -> (u64, String) {
+        (self.first_seq + self.entries, self.head_hash.clone())
+    }
+}
+
+/// Verify one file. It must go on from `next` (number and `prev_hash`);
+/// without that, it may start anywhere.
 fn verify_reader_with(
     mut reader: impl BufRead,
+    next: Option<(u64, String)>,
     mut visit: impl FnMut(usize, &AuditEntry) -> Result<(), AuditError>,
 ) -> Result<VerifyReport, AuditError> {
+    let continues = next.as_ref().is_some_and(|(n, _)| *n > 0);
+    let mut start = next;
     let mut prev = GENESIS.to_owned();
+    let mut first_seq = 0;
     let mut n = 0u64;
     let mut signed = false;
     let mut line = Vec::new();
@@ -293,6 +402,13 @@ fn verify_reader_with(
         if serde_json::to_vec(&e).expect("serializable") != line {
             return Err(broken("line is not in the form the log writes".into()));
         }
+        if lineno == 1 {
+            (n, prev) = start.take().unwrap_or(match e.seq {
+                0 => (0, GENESIS.to_owned()),
+                n => (n, e.prev_hash.clone()),
+            });
+            first_seq = n;
+        }
         if e.seq != n {
             return Err(broken(format!("expected seq {n}, found {}", e.seq)));
         }
@@ -307,11 +423,103 @@ fn verify_reader_with(
         prev = e.hash;
         n += 1;
     }
+    // a file is only ever started with an entry in it
+    if continues && start.is_some() {
+        return Err(AuditError::Broken {
+            line: 1,
+            reason: "empty although the log goes on here".into(),
+        });
+    }
     Ok(VerifyReport {
-        entries: n,
+        entries: n - first_seq,
+        first_seq,
+        files: 1,
         head_hash: prev,
         signed,
     })
+}
+
+/// The number of the first entry, if it can be read. Leaves the position at
+/// the start.
+fn first_seq(log: &mut BufReader<File>) -> std::io::Result<Option<u64>> {
+    let mut line = Vec::new();
+    log.read_until(b'\n', &mut line)?;
+    log.seek(SeekFrom::Start(0))?;
+    Ok(serde_json::from_slice::<AuditEntry>(&line)
+        .ok()
+        .map(|e| e.seq))
+}
+
+/// `path` with something added to the file name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// The name of a completed file whose first entry is `first`. Twelve digits,
+/// so that names sort in order.
+fn completed_path(path: &Path, first: u64) -> PathBuf {
+    beside(path, &format!(".{first:012}"))
+}
+
+/// The next file, until it takes the place of the log.
+fn next_path(path: &Path) -> PathBuf {
+    beside(path, ".next")
+}
+
+/// Completed files of the log at `path` with the number of their first entry,
+/// in order.
+fn earlier_files(path: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(directory(path))? {
+        let file = file?;
+        let number = file.file_name().to_str().and_then(|f| {
+            let digits = f.strip_prefix(name)?.strip_prefix('.')?;
+            let all = digits.len() >= 12 && digits.bytes().all(|b| b.is_ascii_digit());
+            all.then(|| digits.parse().ok())?
+        });
+        if let Some(n) = number {
+            found.push((n, file.path()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Number and `prev_hash` of the entry after the last one in `path`.
+fn end_of(path: &Path, signer: Option<&AuditSigner>) -> Result<(u64, String), AuditError> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut window = 4096u64;
+    let last = loop {
+        let from = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(from))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        let body = tail.strip_suffix(b"\n").unwrap_or(&tail);
+        match body.iter().rposition(|b| *b == b'\n') {
+            Some(i) => break body[i + 1..].to_vec(),
+            None if from == 0 => break body.to_vec(),
+            None => window *= 4,
+        }
+    };
+    let broken = |reason: &str| AuditError::Broken {
+        line: 1,
+        reason: reason.into(),
+    };
+    let e: AuditEntry =
+        serde_json::from_slice(&last).map_err(|_| broken("last entry cannot be read"))?;
+    if e.compute_hash() != e.hash {
+        return Err(broken("last entry was modified"));
+    }
+    if let Some(s) = signer {
+        s.verifier().check(&e).map_err(broken)?;
+    }
+    Ok((e.seq + 1, e.hash))
 }
 
 /// Cut an unfinished last line off the log. Returns it, if there was one.
@@ -370,8 +578,12 @@ fn still_the_log(path: &Path, file: &File, len: u64) -> std::io::Result<()> {
 /// Make a file created in the directory of `path` survive a power loss. Not
 /// every file system can do that; then there is nothing more to do.
 fn sync_directory(path: &Path) {
+    let _ = File::open(directory(path)).and_then(|d| d.sync_all());
+}
+
+fn directory(path: &Path) -> &Path {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let _ = File::open(dir.unwrap_or(Path::new("."))).and_then(|d| d.sync_all());
+    dir.unwrap_or(Path::new("."))
 }
 
 fn save_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -395,9 +607,49 @@ fn private(opts: &mut OpenOptions) -> &mut OpenOptions {
 
 /// Where the unfinished line of a log of `len` bytes is kept.
 fn torn_path(path: &Path, len: u64) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".torn-{len}"));
-    path.with_file_name(name)
+    beside(path, &format!(".torn-{len}"))
+}
+
+/// Open and lock the log as it is. If a move to the next file stopped halfway,
+/// the log is put back first: nobody was told that the next file holds
+/// anything. That file is left to [`set_next_aside`].
+fn open_existing(path: &Path) -> Result<File, AuditError> {
+    let lock = |file: &Path| {
+        let file = OpenOptions::new().append(true).open(file)?;
+        file.try_lock().map_err(|_| AuditError::Locked)?;
+        Ok::<_, AuditError>(file)
+    };
+    let gone = || Ok::<_, std::io::Error>(!path.try_exists()? && next_path(path).try_exists()?);
+    let file = match earlier_files(path)?.pop() {
+        Some((_, last)) if gone()? => {
+            let file = lock(&last)?;
+            // the writer that had the lock may have finished the move
+            if !gone()? {
+                return Err(AuditError::Locked);
+            }
+            std::fs::rename(&last, path)?;
+            sync_directory(path);
+            file
+        }
+        Some(_) if !path.try_exists()? => return Err(AuditError::Missing),
+        _ => lock(path)?,
+    };
+    // likewise: then this is no longer the log
+    still_the_log(path, &file, file.metadata()?.len()).map_err(|_| AuditError::Locked)?;
+    Ok(file)
+}
+
+/// Move what is left of a next file out of the way. Returns where, and its size.
+fn set_next_aside(path: &Path, seq: u64) -> std::io::Result<Option<(PathBuf, usize)>> {
+    let next = next_path(path);
+    if !next.try_exists()? {
+        return Ok(None);
+    }
+    let to = beside(path, &format!(".torn-next-{seq}"));
+    let len = std::fs::metadata(&next)?.len();
+    std::fs::rename(&next, &to)?;
+    sync_directory(path);
+    Ok(Some((to, usize::try_from(len).unwrap_or(usize::MAX))))
 }
 
 /// Called with the outcome once an entry is on disk, or could not be written.
@@ -422,6 +674,15 @@ const MAX_BATCH: usize = 1024;
 /// Pause between attempts to recover the log after a failed write.
 const RETRY_EVERY: Duration = Duration::from_secs(1);
 
+/// How to keep a log.
+#[derive(Default)]
+pub struct LogOptions {
+    /// Sign every entry.
+    pub signer: Option<AuditSigner>,
+    /// Go on in a new file once the log has this many bytes. 0: never.
+    pub max_file: u64,
+}
+
 /// Writer handle. Verifies the existing chain on open; `Sync`.
 ///
 /// One thread owns the file. Entries that arrive while it waits for the disk
@@ -430,6 +691,7 @@ const RETRY_EVERY: Duration = Duration::from_secs(1);
 /// the sync that covers it.
 pub struct AuditLog {
     path: PathBuf,
+    missing_before: u64,
     shared: Arc<Shared>,
     /// `None` only while dropping.
     jobs: Option<Sender<Job>>,
@@ -441,18 +703,27 @@ impl AuditLog {
     /// or to a signed log. An unfinished last line, left by a crash during a
     /// write, is moved to `<file>.torn-<n>` and the recovery is logged.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AuditError> {
-        Self::open_with(path.into(), None)
+        Self::open_with(path, LogOptions::default())
     }
 
     /// Open (or create) a log whose entries are signed. Refuses to append
     /// unless every existing entry was signed with the same key: to start
     /// signing, or to change the key, start a new file.
     pub fn open_signed(path: impl Into<PathBuf>, signer: AuditSigner) -> Result<Self, AuditError> {
-        Self::open_with(path.into(), Some(signer))
+        let options = LogOptions {
+            signer: Some(signer),
+            ..LogOptions::default()
+        };
+        Self::open_with(path, options)
     }
 
-    fn open_with(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
-        let writer = Writer::open(path.clone(), signer)?;
+    /// Open (or create) a log. Only the current file is verified, and that it
+    /// goes on where the one before it ends: a restart takes no longer after
+    /// years of use. [`verify`] reads everything.
+    pub fn open_with(path: impl Into<PathBuf>, options: LogOptions) -> Result<Self, AuditError> {
+        let path = path.into();
+        let writer = Writer::open(path.clone(), options)?;
+        let missing_before = writer.missing_before;
         let shared = writer.shared.clone();
         let (jobs, queue) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -460,6 +731,7 @@ impl AuditLog {
             .spawn(move || writer.run(&queue))?;
         Ok(Self {
             path,
+            missing_before,
             shared,
             jobs: Some(jobs),
             thread: Some(thread),
@@ -469,6 +741,13 @@ impl AuditLog {
     /// Path of the underlying file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// On opening, the entries before this number were not there. Normal once
+    /// completed files have been moved to an archive; otherwise the start of
+    /// the log was cut off.
+    pub fn missing_before(&self) -> u64 {
+        self.missing_before
     }
 
     /// Append an event and fsync it. Returns the written entry. Blocks; async
@@ -533,13 +812,25 @@ impl Drop for AuditLog {
     }
 }
 
-/// Verify a log that is about to be continued.
+/// Verify a log that is about to be continued. The flag says whether the
+/// entries before it are there (or there are none).
 fn verify_for_writing(
     path: &Path,
     signer: Option<&AuditSigner>,
-) -> Result<VerifyReport, AuditError> {
+) -> Result<(VerifyReport, bool), AuditError> {
+    let next = match earlier_files(path)?.pop() {
+        Some((_, before)) => Some(end_of(&before, signer).map_err(|source| {
+            let name = before.file_name().unwrap_or_default();
+            AuditError::InFile {
+                file: name.to_string_lossy().into(),
+                source: Box::new(source),
+            }
+        })?),
+        None => None,
+    };
+    let linked = next.is_some();
     let mut last = None;
-    let report = verify_reader_with(BufReader::new(File::open(path)?), |line, e| {
+    let report = verify_reader_with(BufReader::new(File::open(path)?), next, |line, e| {
         if signer.is_some() && e.sig.is_none() {
             return Err(AuditError::Signature {
                 line,
@@ -549,7 +840,8 @@ fn verify_for_writing(
         last = Some((line, e.clone()));
         Ok(())
     })?;
-    match (signer, last) {
+    let linked = linked || report.first_seq == 0;
+    let report = match (signer, last) {
         (None, _) if report.signed => Err(AuditError::SigningMode),
         // The last hash covers every entry before it, so its signature
         // vouches for the whole file: restarting stays fast on long logs.
@@ -559,19 +851,24 @@ fn verify_for_writing(
             .map(|()| report)
             .map_err(|reason| AuditError::Signature { line, reason }),
         _ => Ok(report),
-    }
+    }?;
+    Ok((report, linked))
 }
 
 /// The thread that owns the file.
 struct Writer {
     path: PathBuf,
-    signer: Option<AuditSigner>,
+    options: LogOptions,
     /// `None` after a failure, until the log has been opened again.
     file: Option<File>,
     /// Length of the file up to the last synced entry. Whatever follows after
     /// a failed write was never confirmed to anyone.
     len: u64,
+    /// Number of the first entry in the file.
+    first_seq: u64,
     next_seq: u64,
+    /// See [`AuditLog::missing_before`].
+    missing_before: u64,
     head: String,
     shared: Arc<Shared>,
     /// Set after a failed write: when to try to recover.
@@ -579,31 +876,43 @@ struct Writer {
 }
 
 impl Writer {
-    fn open(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
-        let file = private(OpenOptions::new().create(true).append(true)).open(&path)?;
-        sync_directory(&path);
+    fn open(path: PathBuf, options: LogOptions) -> Result<Self, AuditError> {
+        if !path.try_exists()?
+            && !next_path(&path).try_exists()?
+            && earlier_files(&path)?.is_empty()
+        {
+            private(OpenOptions::new().create(true).append(true)).open(&path)?;
+            sync_directory(&path);
+        }
         // One writer per file: two processes appending would fork the chain.
-        file.try_lock().map_err(|_| AuditError::Locked)?;
+        let file = open_existing(&path)?;
         // Only after taking the lock, so nobody appends in between.
         let len = file.metadata()?.len();
         let torn = take_torn_tail(&path, &file)?;
-        let report = verify_for_writing(&path, signer.as_ref())?;
+        let (report, linked) = verify_for_writing(&path, options.signer.as_ref())?;
+        let (next_seq, _) = report.end();
+        let aside = set_next_aside(&path, next_seq)?;
         let shared = Arc::new(Shared {
             head: Mutex::new(report.head_hash.clone()),
             writable: AtomicBool::new(true),
         });
         let mut writer = Writer {
             path: path.clone(),
-            signer,
+            options,
             len: file.metadata()?.len(),
             file: Some(file),
-            next_seq: report.entries,
+            first_seq: report.first_seq,
+            next_seq,
+            missing_before: if linked { 0 } else { report.first_seq },
             head: report.head_hash,
             shared,
             retry_at: None,
         };
         if let Some(torn) = torn {
             writer.log_recovery(&torn_path(&path, len), torn.len())?;
+        }
+        if let Some((to, len)) = aside {
+            writer.log_recovery(&to, len)?;
         }
         Ok(writer)
     }
@@ -682,16 +991,20 @@ impl Writer {
                 sig: None,
             };
             e.hash = e.compute_hash();
-            e.sig = self.signer.as_ref().map(|s| s.sign(&e.hash));
+            e.sig = self.options.signer.as_ref().map(|s| s.sign(&e.hash));
             serde_json::to_writer(&mut lines, &e).expect("serializable");
             lines.push(b'\n');
             entries.push(e);
         }
         let file = self.file.as_mut().expect("checked by the caller");
         still_the_log(&self.path, file, self.len)?;
-        file.write_all(&lines)?;
-        file.sync_data()?;
-        self.len += lines.len() as u64;
+        if self.options.max_file > 0 && self.len >= self.options.max_file {
+            self.start_next_file(&lines)?;
+        } else {
+            file.write_all(&lines)?;
+            file.sync_data()?;
+            self.len += lines.len() as u64;
+        }
         self.next_seq += entries.len() as u64;
         if let Some(last) = entries.last() {
             self.head.clone_from(&last.hash);
@@ -699,6 +1012,28 @@ impl Writer {
             head.clone_from(&last.hash);
         }
         Ok(entries)
+    }
+
+    /// Complete the current file and go on with `lines` in a new one. The new
+    /// file is on disk before anything is renamed, so whatever happens in
+    /// between, [`open_existing`] finds the log as it was.
+    fn start_next_file(&mut self, lines: &[u8]) -> std::io::Result<()> {
+        let next = next_path(&self.path);
+        let mut file = private(OpenOptions::new().append(true).create_new(true)).open(&next)?;
+        file.try_lock()?;
+        file.write_all(lines)?;
+        file.sync_all()?;
+        let completed = completed_path(&self.path, self.first_seq);
+        if completed.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(&self.path, completed)?;
+        std::fs::rename(&next, &self.path)?;
+        sync_directory(&self.path);
+        self.file = Some(file);
+        self.len = lines.len() as u64;
+        self.first_seq = self.next_seq;
+        Ok(())
     }
 
     fn try_recover(&mut self) {
@@ -721,8 +1056,7 @@ impl Writer {
     /// `<file>.torn-<n>`, and continue only from the entry confirmed last.
     fn recover(&mut self) -> Result<(), AuditError> {
         // not `create`: a log that is gone must not be started over
-        let file = OpenOptions::new().append(true).open(&self.path)?;
-        file.try_lock().map_err(|_| AuditError::Locked)?;
+        let file = open_existing(&self.path)?;
         let len = file.metadata()?.len();
         let mut saved = None;
         if len > self.len {
@@ -736,15 +1070,16 @@ impl Writer {
             file.sync_all()?;
             saved = Some((to, rest.len()));
         }
-        let report = verify_for_writing(&self.path, self.signer.as_ref())?;
-        if report.entries != self.next_seq || report.head_hash != self.head {
+        let (report, _) = verify_for_writing(&self.path, self.options.signer.as_ref())?;
+        if report.end() != (self.next_seq, self.head.clone()) {
             return Err(AuditError::Broken {
                 line: usize::try_from(report.entries).unwrap_or(usize::MAX),
                 reason: "not the log that was being written".into(),
             });
         }
+        let aside = set_next_aside(&self.path, self.next_seq)?;
         self.file = Some(file);
-        let (saved_as, bytes) = saved.unwrap_or_default();
+        let (saved_as, bytes) = saved.or(aside).unwrap_or_default();
         self.log_recovery(&saved_as, bytes)
     }
 
@@ -803,7 +1138,7 @@ mod tests {
     fn a_failed_write_is_recovered_without_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("audit.jsonl");
-        let mut w = Writer::open(p.clone(), None).unwrap();
+        let mut w = Writer::open(p.clone(), LogOptions::default()).unwrap();
         write_one(&mut w, "a").unwrap();
 
         // a handle that cannot write stands in for a full disk
@@ -833,7 +1168,7 @@ mod tests {
     fn recovery_refuses_another_log() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("audit.jsonl");
-        let mut w = Writer::open(p.clone(), None).unwrap();
+        let mut w = Writer::open(p.clone(), LogOptions::default()).unwrap();
         for id in ["a", "b"] {
             write_one(&mut w, id).unwrap();
         }
@@ -965,7 +1300,7 @@ mod tests {
         std::fs::write(&p, format!("{}\n{}\n{}\n", lines[1], lines[0], lines[2])).unwrap();
         assert!(matches!(
             verify(&p),
-            Err(AuditError::Broken { line: 1, .. })
+            Err(AuditError::Broken { line: 2, .. })
         ));
     }
 
@@ -992,7 +1327,11 @@ mod tests {
 
     fn check(p: &Path) -> Result<VerifyReport, AuditError> {
         let key = AuditVerifier::from_pem(&key_pair(1).1).unwrap();
-        verify_with(p, None, Some(&key))
+        let checks = Checks {
+            key: Some(&key),
+            ..Checks::default()
+        };
+        verify_with(p, checks)
     }
 
     /// Three signed entries.
@@ -1170,7 +1509,7 @@ mod tests {
     fn a_log_that_was_cut_while_open_is_not_continued() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("audit.jsonl");
-        let mut w = Writer::open(p.clone(), None).unwrap();
+        let mut w = Writer::open(p.clone(), LogOptions::default()).unwrap();
         write_one(&mut w, "a").unwrap();
         // what logrotate's copytruncate does
         OpenOptions::new()
@@ -1183,5 +1522,202 @@ mod tests {
         w.try_recover();
         assert!(!w.shared.writable.load(Ordering::Relaxed));
         assert_eq!(std::fs::metadata(&p).unwrap().len(), 0);
+    }
+
+    /// Files of `max_file` bytes; three entries fill one.
+    fn small_files() -> LogOptions {
+        LogOptions {
+            max_file: 700,
+            ..LogOptions::default()
+        }
+    }
+
+    fn names(dir: &tempfile::TempDir) -> Vec<String> {
+        let files = std::fs::read_dir(dir.path()).unwrap();
+        let mut names: Vec<_> = files
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A log of ten entries in four files.
+    fn write_files(dir: &tempfile::TempDir) -> PathBuf {
+        let p = dir.path().join("audit.jsonl");
+        // reopened every time: a restart changes nothing
+        for i in 0..10 {
+            let log = AuditLog::open_with(&p, small_files()).unwrap();
+            assert_eq!(log.append("egress", "r", json!({})).unwrap().seq, i);
+            assert_eq!(log.missing_before(), 0);
+        }
+        let expected = [
+            "audit.jsonl",
+            "audit.jsonl.000000000000",
+            "audit.jsonl.000000000003",
+            "audit.jsonl.000000000006",
+        ];
+        assert_eq!(names(dir), expected);
+        p
+    }
+
+    #[test]
+    fn the_chain_runs_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_files(&dir);
+        let r = verify(&p).unwrap();
+        assert_eq!((r.entries, r.first_seq, r.files), (10, 0, 4));
+        let mut seen = Vec::new();
+        verify_each(&p, Checks::default(), |e| seen.push(e.seq)).unwrap();
+        assert_eq!(seen, (0..10).collect::<Vec<_>>());
+
+        // a change in a completed file is found, and named
+        let second = completed_path(&p, 3);
+        let good = std::fs::read_to_string(&second).unwrap();
+        std::fs::write(&second, good.replacen("egress", "ingress", 1)).unwrap();
+        let e = verify(&p).unwrap_err().to_string();
+        assert!(e.starts_with("audit.jsonl.000000000003: line 1"), "{e}");
+        // so is a missing one, a shortened one and one in the wrong place
+        std::fs::write(&second, &good[..good.find('\n').unwrap() + 1]).unwrap();
+        assert!(verify(&p).is_err());
+        std::fs::remove_file(&second).unwrap();
+        assert!(verify(&p).is_err());
+        std::fs::copy(completed_path(&p, 6), &second).unwrap();
+        assert!(verify(&p).is_err());
+        std::fs::write(&second, good).unwrap();
+        verify(&p).unwrap();
+    }
+
+    #[test]
+    fn completed_files_can_be_moved_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_files(&dir);
+        let mut before = String::new();
+        verify_each(&p, Checks::default(), |e| {
+            if e.seq == 5 {
+                before.clone_from(&e.hash);
+            }
+        })
+        .unwrap();
+        std::fs::remove_file(completed_path(&p, 0)).unwrap();
+        std::fs::remove_file(completed_path(&p, 3)).unwrap();
+
+        // the start is missing, and that must not pass for a whole log
+        assert!(matches!(
+            verify(&p),
+            Err(AuditError::MissingStart { first: 6 })
+        ));
+        let partial = Checks {
+            partial: true,
+            ..Checks::default()
+        };
+        assert_eq!(verify_with(&p, partial).unwrap().entries, 4);
+        // the hash noted when they were moved proves that nothing is between
+        assert_eq!(verify_with_anchor(&p, &before).unwrap().first_seq, 6);
+        assert!(verify_with_anchor(&p, &"0".repeat(63)).is_err());
+
+        let log = AuditLog::open_with(&p, small_files()).unwrap();
+        assert_eq!(log.missing_before(), 0, "the file before it is there");
+        drop(log);
+        std::fs::remove_file(completed_path(&p, 6)).unwrap();
+        let log = AuditLog::open_with(&p, small_files()).unwrap();
+        assert_eq!(log.missing_before(), 9);
+        assert_eq!(log.append("egress", "r", json!({})).unwrap().seq, 10);
+    }
+
+    #[test]
+    fn a_log_is_not_started_over_while_earlier_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write_files(&dir);
+        let log = std::fs::read(&p).unwrap();
+        std::fs::write(&p, "").unwrap();
+        assert!(AuditLog::open_with(&p, small_files()).is_err(), "emptied");
+        assert!(verify(&p).is_err());
+        std::fs::remove_file(&p).unwrap();
+        assert!(matches!(
+            AuditLog::open_with(&p, small_files()),
+            Err(AuditError::Missing)
+        ));
+        // an older file in its place
+        std::fs::copy(completed_path(&p, 3), &p).unwrap();
+        assert!(AuditLog::open_with(&p, small_files()).is_err());
+        assert!(verify(&p).is_err());
+        std::fs::write(&p, log).unwrap();
+        AuditLog::open_with(&p, small_files()).unwrap();
+    }
+
+    #[test]
+    fn a_crash_while_starting_a_file_loses_nothing() {
+        let torn = b"{\"seq\":10,\"ts";
+        // before the first rename, and between the two
+        for renamed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = write_files(&dir);
+            std::fs::write(next_path(&p), torn).unwrap();
+            if renamed {
+                std::fs::rename(&p, completed_path(&p, 9)).unwrap();
+            }
+            let log = AuditLog::open_with(&p, small_files()).unwrap();
+            assert_eq!(log.append("egress", "r", json!({})).unwrap().seq, 11);
+            drop(log);
+            assert_eq!(verify(&p).unwrap().entries, 12);
+            assert!(!next_path(&p).exists());
+            let kept = beside(&p, ".torn-next-10");
+            assert_eq!(std::fs::read(kept).unwrap(), torn);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_started_is_recovered_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let mut w = Writer::open(p.clone(), small_files()).unwrap();
+        for _ in 0..3 {
+            write_one(&mut w, "a").unwrap();
+        }
+        // in the way of the completed file: found only after the new one exists
+        let taken = completed_path(&p, 0);
+        std::fs::create_dir(&taken).unwrap();
+        assert!(matches!(write_one(&mut w, "b"), Err(AuditError::Io(_))));
+        std::fs::remove_dir(&taken).unwrap();
+        w.try_recover();
+        assert_eq!(write_one(&mut w, "c").unwrap().seq, 4);
+        let r = verify(&p).unwrap();
+        assert_eq!((r.entries, r.files), (5, 2));
+    }
+
+    #[test]
+    fn the_lock_holds_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let log = AuditLog::open_with(&p, small_files()).unwrap();
+        for _ in 0..20 {
+            log.append("egress", "r", json!({})).unwrap();
+            let second = AuditLog::open_with(&p, small_files());
+            assert!(matches!(second, Err(AuditError::Locked)));
+        }
+    }
+
+    #[test]
+    fn a_log_can_be_verified_while_files_are_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let log = AuditLog::open_with(&p, small_files()).unwrap();
+        log.append("egress", "r", json!({})).unwrap();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                for _ in 0..300 {
+                    log.append("egress", "r", json!({})).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                match verify(&p) {
+                    Ok(_) => {}
+                    // between the two renames
+                    Err(AuditError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        assert_eq!(verify(&p).unwrap().entries, 301);
     }
 }

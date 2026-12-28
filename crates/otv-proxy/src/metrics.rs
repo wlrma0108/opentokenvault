@@ -16,6 +16,8 @@ pub struct Metrics {
     upstream_seconds_micros: AtomicU64,
     masked: [AtomicU64; PiiKind::ALL.len()],
     blocked: Mutex<BTreeMap<&'static str, u64>>,
+    cut: Mutex<BTreeMap<&'static str, u64>>,
+    not_restored: AtomicU64,
 }
 
 impl Metrics {
@@ -50,6 +52,22 @@ impl Metrics {
         self.upstream_errors.fetch_add(1, Relaxed);
     }
 
+    /// An answer broke off: `failed` upstream, or `cancelled` by the caller.
+    pub fn answer_cut(&self, reason: &'static str) {
+        *self
+            .cut
+            .lock()
+            .expect("metrics mutex")
+            .entry(reason)
+            .or_insert(0) += 1;
+    }
+
+    /// An answer went to the caller with markers in it: too large, or no
+    /// memory left for it (restore mode).
+    pub fn answer_not_restored(&self) {
+        self.not_restored.fetch_add(1, Relaxed);
+    }
+
     /// Render in Prometheus exposition format.
     pub fn render(&self, audit_writable: bool, in_flight: usize) -> String {
         let mut out = String::new();
@@ -71,6 +89,17 @@ impl Metrics {
                 "otv_requests_blocked_total{{reason=\"{reason}\"}} {n}\n"
             ));
         }
+        out.push_str("# HELP otv_answers_cut_total Answers that broke off after they had begun: failed upstream or cancelled by the caller.\n# TYPE otv_answers_cut_total counter\n");
+        for (reason, n) in self.cut.lock().expect("metrics mutex").iter() {
+            out.push_str(&format!(
+                "otv_answers_cut_total{{reason=\"{reason}\"}} {n}\n"
+            ));
+        }
+        out.push_str("# HELP otv_answers_not_restored_total Answers passed on with markers because of their size or for lack of memory.\n# TYPE otv_answers_not_restored_total counter\n");
+        out.push_str(&format!(
+            "otv_answers_not_restored_total {}\n",
+            self.not_restored.load(Relaxed)
+        ));
         out.push_str("# HELP otv_upstream_errors_total Upstream calls that failed.\n# TYPE otv_upstream_errors_total counter\n");
         out.push_str(&format!(
             "otv_upstream_errors_total {}\n",

@@ -95,6 +95,11 @@ impl Markers {
         self.originals.is_empty()
     }
 
+    /// Bytes of the longest original.
+    pub fn longest(&self) -> usize {
+        self.originals.values().map(|v| v.len()).max().unwrap_or(0)
+    }
+
     /// Put the originals back into plain text.
     pub fn restore_text(&self, text: &str) -> String {
         self.fill(text, &mut UrlState::default(), false)
@@ -309,6 +314,7 @@ pub struct SseRestorer {
     buffer: Vec<u8>,
     held: Vec<Held>,
     urls: HashMap<String, UrlState>,
+    given_up: bool,
 }
 
 impl SseRestorer {
@@ -319,11 +325,15 @@ impl SseRestorer {
             buffer: Vec::new(),
             held: Vec::new(),
             urls: HashMap::new(),
+            given_up: false,
         }
     }
 
     /// Take the next bytes from the upstream; returns what can be sent on.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.given_up {
+            return bytes.to_vec();
+        }
         let mut from = self.buffer.len().saturating_sub(3);
         self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -338,6 +348,20 @@ impl SseRestorer {
         if self.buffer.len() > EVENT_MAX {
             out.append(&mut self.buffer);
         }
+        out
+    }
+
+    /// Bytes held back until more arrives.
+    pub fn waiting(&self) -> usize {
+        self.buffer.len() + self.held.iter().map(|h| h.text.len()).sum::<usize>()
+    }
+
+    /// Hold nothing back any longer, and restore nothing. Returns what was.
+    pub fn give_up(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.release(|_| true, &mut out);
+        out.append(&mut self.buffer);
+        self.given_up = true;
         out
     }
 
@@ -676,5 +700,27 @@ mod tests {
             out.contains("홍길동") && out.contains("010-1234-5678"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn giving_up_loses_no_text() {
+        let mut r = SseRestorer::new(markers());
+        let event = |t: &str| format!("data: {}\n\n", json!({"delta": {"text": t}}));
+        let first = r.push(event("a [REDACTED:NA").as_bytes());
+        let half = &event("ME_1] b")[..12];
+        let second = r.push(half.as_bytes());
+        assert!(second.is_empty() && r.waiting() > half.len());
+        let rest = r.give_up();
+        assert_eq!(r.waiting(), 0);
+        let after = r.push(&event("ME_1] b").as_bytes()[12..]);
+        assert!(r.finish().is_empty());
+        let all = String::from_utf8([first, rest, after].concat()).unwrap();
+        let text: String = all
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(|d| serde_json::from_str::<Value>(d).unwrap())
+            .map(|v| v["delta"]["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(text, "a [REDACTED:NAME_1] b");
     }
 }
