@@ -24,7 +24,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -76,8 +79,9 @@ pub enum AuditError {
     /// Another process holds the log open for writing.
     #[error("audit log is locked by another writer")]
     Locked,
-    /// An earlier write failed; the writer refuses to continue.
-    #[error("an earlier audit write failed; reopen the log to verify and recover")]
+    /// An earlier write failed and the log could not be recovered yet. The
+    /// writer keeps trying.
+    #[error("the audit log cannot be written; waiting for it to recover")]
     Failed,
     /// The chain is broken at `line`.
     #[error("line {line}: chain broken: {reason}")]
@@ -310,15 +314,6 @@ fn verify_reader_with(
     })
 }
 
-struct State {
-    file: File,
-    next_seq: u64,
-    head: String,
-    /// Set after a failed write: the file may end in a torn line, so any
-    /// further append would be unverifiable. Re-open (which verifies) to recover.
-    failed: bool,
-}
-
 /// Cut an unfinished last line off the log. Returns it, if there was one.
 ///
 /// A crash or power loss during a write leaves such a line. Its request was
@@ -345,13 +340,28 @@ fn take_torn_tail(path: &Path, file: &File) -> std::io::Result<Option<Vec<u8>>> 
             return Ok(None);
         }
         // keep a copy before cutting: nothing is lost if we stop in between
-        let mut copy = File::create(torn_path(path, len))?;
-        copy.write_all(&torn)?;
-        copy.sync_all()?;
+        save_copy(&torn_path(path, len), &torn)?;
         file.set_len(len - torn.len() as u64)?;
         file.sync_all()?;
         return Ok(Some(torn));
     }
+}
+
+fn save_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut copy =
+        private(OpenOptions::new().write(true).create(true).truncate(true)).open(path)?;
+    copy.write_all(bytes)?;
+    copy.sync_all()
+}
+
+/// Files that hold audit metadata are for their owner only.
+fn private(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts
 }
 
 /// Where the unfinished line of a log of `len` bytes is kept.
@@ -361,11 +371,40 @@ fn torn_path(path: &Path, len: u64) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Called with the outcome once an entry is on disk, or could not be written.
+type Done = Box<dyn FnOnce(Result<AuditEntry, AuditError>) + Send>;
+
+struct Job {
+    event: String,
+    request_id: String,
+    detail: Value,
+    done: Done,
+}
+
+/// What the handle and its writer thread share.
+struct Shared {
+    head: Mutex<String>,
+    writable: AtomicBool,
+}
+
+/// Entries written and synced together at most.
+const MAX_BATCH: usize = 1024;
+
+/// Pause between attempts to recover the log after a failed write.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
+
 /// Writer handle. Verifies the existing chain on open; `Sync`.
+///
+/// One thread owns the file. Entries that arrive while it waits for the disk
+/// are written and synced together, so a slow disk delays each caller but
+/// does not limit how many are served. A caller hears of its entry only after
+/// the sync that covers it.
 pub struct AuditLog {
     path: PathBuf,
-    signer: Option<AuditSigner>,
-    state: Mutex<State>,
+    shared: Arc<Shared>,
+    /// `None` only while dropping.
+    jobs: Option<Sender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AuditLog {
@@ -384,60 +423,18 @@ impl AuditLog {
     }
 
     fn open_with(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600); // audit metadata is still sensitive
-        }
-        let file = opts.open(&path)?;
-        // One writer per file: two processes appending would fork the chain.
-        file.try_lock().map_err(|_| AuditError::Locked)?;
-        // Only after taking the lock, so nobody appends in between.
-        let len = file.metadata()?.len();
-        let torn = take_torn_tail(&path, &file)?;
-        let mut last = None;
-        let report = verify_reader_with(BufReader::new(File::open(&path)?), |line, e| {
-            if signer.is_some() && e.sig.is_none() {
-                return Err(AuditError::Signature {
-                    line,
-                    reason: "entry is not signed",
-                });
-            }
-            last = Some((line, e.clone()));
-            Ok(())
-        })?;
-        match (&signer, last) {
-            (None, _) if report.signed => return Err(AuditError::SigningMode),
-            // The last hash covers every entry before it, so its signature
-            // vouches for the whole file: restarting stays fast on long logs.
-            (Some(s), Some((line, e))) => s
-                .verifier()
-                .check(&e)
-                .map_err(|reason| AuditError::Signature { line, reason })?,
-            _ => {}
-        }
-        let log = Self {
+        let writer = Writer::open(path.clone(), signer)?;
+        let shared = writer.shared.clone();
+        let (jobs, queue) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("audit-log".into())
+            .spawn(move || writer.run(&queue))?;
+        Ok(Self {
             path,
-            signer,
-            state: Mutex::new(State {
-                file,
-                next_seq: report.entries,
-                head: report.head_hash,
-                failed: false,
-            }),
-        };
-        if let Some(torn) = torn {
-            let saved_as = torn_path(&log.path, len);
-            let name = saved_as.file_name().unwrap_or_default().to_string_lossy();
-            log.append(
-                "log_recovered",
-                "",
-                json!({"bytes": torn.len(), "saved_as": name}),
-            )?;
-        }
-        Ok(log)
+            shared,
+            jobs: Some(jobs),
+            thread: Some(thread),
+        })
     }
 
     /// Path of the underlying file.
@@ -445,52 +442,286 @@ impl AuditLog {
         &self.path
     }
 
-    /// Append an event and fsync it. Returns the written entry.
+    /// Append an event and fsync it. Returns the written entry. Blocks; async
+    /// callers use [`AuditLog::submit`].
     pub fn append(
         &self,
         event: &str,
         request_id: &str,
-        mut detail: Value,
+        detail: Value,
     ) -> Result<AuditEntry, AuditError> {
-        // sorted keys make the encoding canonical
-        detail.sort_all_objects();
-        let mut st = self.state.lock().expect("audit mutex poisoned");
-        if st.failed {
-            return Err(AuditError::Failed);
-        }
-        let ts = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .expect("formattable");
-        let mut e = AuditEntry {
-            seq: st.next_seq,
-            ts,
+        let (tx, rx) = mpsc::channel();
+        self.submit(event, request_id, detail, move |r| {
+            let _ = tx.send(r);
+        });
+        rx.recv().unwrap_or(Err(AuditError::Failed))
+    }
+
+    /// Append an event without waiting. `done` gets the entry once it is on
+    /// disk, or the error. It runs on the writer thread, so it must be quick.
+    /// If the writer is gone, `done` is dropped without being called.
+    pub fn submit(
+        &self,
+        event: &str,
+        request_id: &str,
+        detail: Value,
+        done: impl FnOnce(Result<AuditEntry, AuditError>) + Send + 'static,
+    ) {
+        let job = Job {
             event: event.to_owned(),
             request_id: request_id.to_owned(),
             detail,
-            prev_hash: st.head.clone(),
-            hash: String::new(),
-            sig: None,
+            done: Box::new(done),
         };
-        e.hash = e.compute_hash();
-        e.sig = self.signer.as_ref().map(|s| s.sign(&e.hash));
-        let mut line = serde_json::to_vec(&e).expect("serializable");
-        line.push(b'\n');
-        if let Err(e) = st.file.write_all(&line).and_then(|()| st.file.sync_data()) {
-            st.failed = true;
-            return Err(e.into());
-        }
-        st.next_seq += 1;
-        st.head = e.hash.clone();
-        Ok(e)
+        // an error returns the job, and dropping it drops `done`
+        let _ = self.jobs.as_ref().expect("open").send(job);
+    }
+
+    /// Can entries be written? `false` from a failed write until the log has
+    /// recovered.
+    pub fn is_writable(&self) -> bool {
+        self.shared.writable.load(Ordering::Relaxed)
+            && self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Current head hash.
     pub fn head(&self) -> String {
-        self.state
+        self.shared
+            .head
             .lock()
             .expect("audit mutex poisoned")
-            .head
             .clone()
+    }
+}
+
+impl Drop for AuditLog {
+    /// Writes what is queued and releases the file lock.
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Verify a log that is about to be continued.
+fn verify_for_writing(
+    path: &Path,
+    signer: Option<&AuditSigner>,
+) -> Result<VerifyReport, AuditError> {
+    let mut last = None;
+    let report = verify_reader_with(BufReader::new(File::open(path)?), |line, e| {
+        if signer.is_some() && e.sig.is_none() {
+            return Err(AuditError::Signature {
+                line,
+                reason: "entry is not signed",
+            });
+        }
+        last = Some((line, e.clone()));
+        Ok(())
+    })?;
+    match (signer, last) {
+        (None, _) if report.signed => Err(AuditError::SigningMode),
+        // The last hash covers every entry before it, so its signature
+        // vouches for the whole file: restarting stays fast on long logs.
+        (Some(s), Some((line, e))) => s
+            .verifier()
+            .check(&e)
+            .map(|()| report)
+            .map_err(|reason| AuditError::Signature { line, reason }),
+        _ => Ok(report),
+    }
+}
+
+/// The thread that owns the file.
+struct Writer {
+    path: PathBuf,
+    signer: Option<AuditSigner>,
+    /// `None` after a failure, until the log has been opened again.
+    file: Option<File>,
+    /// Length of the file up to the last synced entry. Whatever follows after
+    /// a failed write was never confirmed to anyone.
+    len: u64,
+    next_seq: u64,
+    head: String,
+    shared: Arc<Shared>,
+    /// Set after a failed write: when to try to recover.
+    retry_at: Option<Instant>,
+}
+
+impl Writer {
+    fn open(path: PathBuf, signer: Option<AuditSigner>) -> Result<Self, AuditError> {
+        let file = private(OpenOptions::new().create(true).append(true)).open(&path)?;
+        // One writer per file: two processes appending would fork the chain.
+        file.try_lock().map_err(|_| AuditError::Locked)?;
+        // Only after taking the lock, so nobody appends in between.
+        let len = file.metadata()?.len();
+        let torn = take_torn_tail(&path, &file)?;
+        let report = verify_for_writing(&path, signer.as_ref())?;
+        let shared = Arc::new(Shared {
+            head: Mutex::new(report.head_hash.clone()),
+            writable: AtomicBool::new(true),
+        });
+        let mut writer = Writer {
+            path: path.clone(),
+            signer,
+            len: file.metadata()?.len(),
+            file: Some(file),
+            next_seq: report.entries,
+            head: report.head_hash,
+            shared,
+            retry_at: None,
+        };
+        if let Some(torn) = torn {
+            writer.log_recovery(&torn_path(&path, len), torn.len())?;
+        }
+        Ok(writer)
+    }
+
+    fn run(mut self, queue: &Receiver<Job>) {
+        loop {
+            // while the log is down, look after it even if nobody writes:
+            // an instance that is not ready gets no requests
+            let first = match self.retry_at {
+                None => queue.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => queue.recv_timeout(at.saturating_duration_since(Instant::now())),
+            };
+            if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+                self.try_recover();
+            }
+            let first = match first {
+                Ok(job) => job,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            let mut batch = vec![first];
+            batch.extend(queue.try_iter().take(MAX_BATCH - 1));
+            self.write_batch(batch);
+        }
+    }
+
+    fn write_batch(&mut self, batch: Vec<Job>) {
+        if self.file.is_none() {
+            for job in batch {
+                (job.done)(Err(AuditError::Failed));
+            }
+            return;
+        }
+        let mut dones = Vec::with_capacity(batch.len());
+        let events = batch.into_iter().map(|job| {
+            dones.push(job.done);
+            (job.event, job.request_id, job.detail)
+        });
+        let events: Vec<_> = events.collect();
+        match self.write(events) {
+            Ok(entries) => {
+                for (done, entry) in dones.into_iter().zip(entries) {
+                    done(Ok(entry));
+                }
+            }
+            Err(e) => {
+                self.file = None;
+                self.retry_at = Some(Instant::now() + RETRY_EVERY);
+                self.shared.writable.store(false, Ordering::Relaxed);
+                for done in dones {
+                    let same = std::io::Error::new(e.kind(), e.to_string());
+                    done(Err(same.into()));
+                }
+            }
+        }
+    }
+
+    /// Write and sync entries as one piece. On an error none of them counts.
+    fn write(&mut self, events: Vec<(String, String, Value)>) -> std::io::Result<Vec<AuditEntry>> {
+        let ts = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("formattable");
+        let mut lines = Vec::new();
+        let mut entries: Vec<AuditEntry> = Vec::with_capacity(events.len());
+        for (seq, (event, request_id, mut detail)) in (self.next_seq..).zip(events) {
+            // sorted keys make the encoding canonical
+            detail.sort_all_objects();
+            let mut e = AuditEntry {
+                seq,
+                ts: ts.clone(),
+                event,
+                request_id,
+                detail,
+                prev_hash: entries.last().map_or(&self.head, |e| &e.hash).clone(),
+                hash: String::new(),
+                sig: None,
+            };
+            e.hash = e.compute_hash();
+            e.sig = self.signer.as_ref().map(|s| s.sign(&e.hash));
+            serde_json::to_writer(&mut lines, &e).expect("serializable");
+            lines.push(b'\n');
+            entries.push(e);
+        }
+        let file = self.file.as_mut().expect("checked by the caller");
+        file.write_all(&lines)?;
+        file.sync_data()?;
+        self.len += lines.len() as u64;
+        self.next_seq += entries.len() as u64;
+        if let Some(last) = entries.last() {
+            self.head.clone_from(&last.hash);
+            let mut head = self.shared.head.lock().expect("audit mutex poisoned");
+            head.clone_from(&last.hash);
+        }
+        Ok(entries)
+    }
+
+    fn try_recover(&mut self) {
+        let started = Instant::now();
+        match self.recover() {
+            Ok(()) => {
+                self.retry_at = None;
+                self.shared.writable.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.file = None;
+                // a long log takes a while to verify: do not do only that
+                let pause = RETRY_EVERY.max(started.elapsed() * 10);
+                self.retry_at = Some(Instant::now() + pause);
+            }
+        }
+    }
+
+    /// Open the log again, move what the failed write left behind to
+    /// `<file>.torn-<n>`, and continue only from the entry confirmed last.
+    fn recover(&mut self) -> Result<(), AuditError> {
+        // not `create`: a log that is gone must not be started over
+        let file = OpenOptions::new().append(true).open(&self.path)?;
+        file.try_lock().map_err(|_| AuditError::Locked)?;
+        let len = file.metadata()?.len();
+        let mut saved = None;
+        if len > self.len {
+            let mut rest = Vec::new();
+            let mut reader = File::open(&self.path)?;
+            reader.seek(SeekFrom::Start(self.len))?;
+            reader.read_to_end(&mut rest)?;
+            let to = torn_path(&self.path, len);
+            save_copy(&to, &rest)?;
+            file.set_len(self.len)?;
+            file.sync_all()?;
+            saved = Some((to, rest.len()));
+        }
+        let report = verify_for_writing(&self.path, self.signer.as_ref())?;
+        if report.entries != self.next_seq || report.head_hash != self.head {
+            return Err(AuditError::Broken {
+                line: usize::try_from(report.entries).unwrap_or(usize::MAX),
+                reason: "not the log that was being written".into(),
+            });
+        }
+        self.file = Some(file);
+        let (saved_as, bytes) = saved.unwrap_or_default();
+        self.log_recovery(&saved_as, bytes)
+    }
+
+    fn log_recovery(&mut self, saved_as: &Path, bytes: usize) -> Result<(), AuditError> {
+        let name = saved_as.file_name().map(|n| n.to_string_lossy());
+        let detail = json!({"bytes": bytes, "saved_as": name});
+        self.write(vec![("log_recovered".into(), String::new(), detail)])?;
+        Ok(())
     }
 }
 
@@ -523,6 +754,92 @@ mod tests {
         let e = log.append("egress", "req-3", json!({})).unwrap();
         assert_eq!(e.seq, 3);
         assert_eq!(verify(&p).unwrap().entries, 4);
+    }
+
+    /// Hand one entry to the writer and return the outcome.
+    fn write_one(w: &mut Writer, id: &str) -> Result<AuditEntry, AuditError> {
+        let (tx, rx) = mpsc::channel();
+        w.write_batch(vec![Job {
+            event: "egress".into(),
+            request_id: id.into(),
+            detail: json!({}),
+            done: Box::new(move |r| tx.send(r).unwrap()),
+        }]);
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn a_failed_write_is_recovered_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let mut w = Writer::open(p.clone(), None).unwrap();
+        write_one(&mut w, "a").unwrap();
+
+        // a handle that cannot write stands in for a full disk
+        w.file = Some(File::open(&p).unwrap());
+        assert!(matches!(write_one(&mut w, "b"), Err(AuditError::Io(_))));
+        assert!(!w.shared.writable.load(Ordering::Relaxed));
+        assert!(matches!(write_one(&mut w, "c"), Err(AuditError::Failed)));
+        // the failed write left one whole entry and a piece of another
+        let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"{\"whole\":1}\n{\"torn").unwrap();
+
+        w.try_recover();
+        assert!(w.shared.writable.load(Ordering::Relaxed));
+        assert_eq!(write_one(&mut w, "d").unwrap().seq, 2);
+        assert_eq!(verify(&p).unwrap().entries, 3);
+        let log = std::fs::read_to_string(&p).unwrap();
+        assert!(log.lines().nth(1).unwrap().contains("log_recovered"));
+        let torn = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .find(|f| f.to_string_lossy().contains(".torn-"))
+            .unwrap();
+        assert_eq!(std::fs::read(torn).unwrap(), b"{\"whole\":1}\n{\"torn");
+    }
+
+    #[test]
+    fn recovery_refuses_another_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let mut w = Writer::open(p.clone(), None).unwrap();
+        for id in ["a", "b"] {
+            write_one(&mut w, id).unwrap();
+        }
+        w.file = None;
+        let good = std::fs::read(&p).unwrap();
+        // removed: must not start over
+        std::fs::remove_file(&p).unwrap();
+        w.try_recover();
+        assert!(w.file.is_none() && !p.exists());
+        // cut short
+        let first = good.iter().position(|b| *b == b'\n').unwrap() + 1;
+        std::fs::write(&p, &good[..first]).unwrap();
+        w.try_recover();
+        assert!(w.file.is_none());
+        std::fs::write(&p, &good).unwrap();
+        w.try_recover();
+        assert!(w.file.is_some());
+    }
+
+    #[test]
+    fn entries_from_many_threads_form_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&p).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let log = &log;
+                s.spawn(move || {
+                    for i in 0..50 {
+                        let id = format!("{t}-{i}");
+                        let e = log.append("egress", &id, json!({})).unwrap();
+                        assert_eq!(e.request_id, id);
+                    }
+                });
+            }
+        });
+        assert_eq!(verify(&p).unwrap().entries, 400);
     }
 
     #[test]
