@@ -11,7 +11,8 @@ data:
 ---
 # StatefulSet, not Deployment: each replica keeps its own hash-chained audit
 # log on its own volume (the log takes an exclusive lock; replicas must not
-# share one file). Ship each pod's log and anchor its head hash externally.
+# share one file). Full files (/data/otv-audit.jsonl.<number>) can be moved to
+# an archive while the pod runs. Anchor the head hash externally.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata: { name: otv-proxy, namespace: otv }
@@ -43,7 +44,7 @@ spec:
             - { name: OTV_TLS_KEY, value: /etc/otv-tls/tls.key }
             - { name: OTV_TLS_CLIENT_CA, value: /etc/otv-tls/ca.crt }
             # has to fit into the memory limit below, next to 256Mi for
-            # parsed JSON and the PDF readers
+            # parsed JSON, 256Mi for answers (restore mode) and the PDF readers
             - { name: OTV_MAX_BODY_MEMORY, value: "268435456" }
           ports: [{ name: https, containerPort: 8080 }]
           # probes need no client certificate. While the audit log cannot be

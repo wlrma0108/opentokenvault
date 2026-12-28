@@ -18,9 +18,12 @@ and credentials on their way to LLM APIs.
 - **Restore mode:** numbered markers, put back in the answer (also streamed)
   for the caller only. The table lives in memory for one request.
 - **Audit log:** hash chain, Ed25519 signatures, external anchors,
-  entries synced in groups, `verify-audit`, and `report` for a period as Markdown.
+  entries synced in groups, files split without a stop (the chain goes on
+  across them), repeated refusals counted, answers that break off,
+  `verify-audit`, and `report` for a period as Markdown.
 - **Limits:** requests in flight and body memory (with a short queue), body
-  size, header and body time, connections per address, clients that do not
+  size, header and body time, connections per address, requests per
+  application, answers held for restoring, clients that do not
   read their answer, memory for parsed JSON, dot segments in paths.
 - **JSON numbers** are forwarded digit by digit.
 - **Transport:** TLS and client certificates, reloaded when renewed; plain HTTP only on loopback
