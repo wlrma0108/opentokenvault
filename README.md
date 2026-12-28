@@ -181,7 +181,7 @@ Presidio는 외국 인명까지 포함한 이름 재현율이 훨씬 높습니�
 | 헬스체크 | `/_otv/healthz`(살아 있음), `/_otv/readyz`(감사로그를 쓸 수 있음, 아니면 503), 컨테이너용 `otv-proxy health`(distroless에 curl이 없어서) |
 | 메트릭 | `/_otv/metrics` (Prometheus): 전달 수, 사유별 차단 수, 종류별 마스킹 수, 업스트림 오류·대기 시간. 내용은 절대 포함하지 않음 |
 | 로그 | stderr, `OTV_LOG_FORMAT=json`이면 한 줄에 JSON 하나 |
-| 종료 | SIGTERM·Ctrl-C에 새 연결을 받지 않고 처리 중인 요청을 끝낸 뒤 종료 |
+| 종료 | SIGTERM·Ctrl-C에 새 연결을 받지 않고 처리 중인 요청을 끝낸 뒤 종료(최대 300초, 신호를 한 번 더 보내면 바로) |
 | 이미지 | distroless nonroot(uid 65532), 감사 볼륨 `/data` 소유권 설정, 의존성 레이어 캐시, `HEALTHCHECK` |
 | CI | 이미지를 빌드해 실제로 띄우고 마스킹·메트릭·SIGTERM 종료·감사로그 검증까지 확인 |
 | 공급망 | Dependabot(cargo, actions, docker), cargo-audit |

@@ -38,20 +38,25 @@ spec:
             # signs every audit entry; auditors verify with the public key
             - { name: OTV_AUDIT_KEY, value: /etc/otv-audit-key/audit.key }
             # mTLS: apps present a certificate signed by ca.crt, and the audit
-            # log names them. Certificates are read at start: roll the pods
-            # after renewal.
+            # log names them. A renewed certificate is picked up within 30 s.
             - { name: OTV_TLS_CERT, value: /etc/otv-tls/tls.crt }
             - { name: OTV_TLS_KEY, value: /etc/otv-tls/tls.key }
             - { name: OTV_TLS_CLIENT_CA, value: /etc/otv-tls/ca.crt }
+            # has to fit into the memory limit below, next to 256Mi for
+            # parsed JSON and the PDF readers
+            - { name: OTV_MAX_BODY_MEMORY, value: "268435456" }
           ports: [{ name: https, containerPort: 8080 }]
           # probes need no client certificate. While the audit log cannot be
           # written the pod is not ready (it recovers by itself), but healthy.
+          # Kubernetes sends SIGTERM and takes the pod out of the Service at the
+          # same time: go on accepting until every node knows.
+          lifecycle: { preStop: { sleep: { seconds: 5 } } }   # Kubernetes 1.30+
           readinessProbe: { httpGet: { path: /_otv/readyz, port: https, scheme: HTTPS }, periodSeconds: 5 }
           livenessProbe: { httpGet: { path: /_otv/healthz, port: https, scheme: HTTPS }, periodSeconds: 15 }
           resources:
             requests: { cpu: 100m, memory: 64Mi }
             # every PDF attachment is read in a child process of up to 512Mi
-            limits: { memory: 1Gi }
+            limits: { memory: 2Gi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -94,6 +99,9 @@ spec:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: otv } }
           podSelector: { matchLabels: { app: otv-proxy } }
       ports: [{ port: 8080, protocol: TCP }]
+    # DNS is a way out too: names such as <data>.example.org reach whoever runs
+    # example.org. Let the resolver answer these pods for cluster names only
+    # (CoreDNS: a server block without `forward`).
     - to:
         - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
           podSelector: { matchLabels: { k8s-app: kube-dns } }
